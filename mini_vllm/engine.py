@@ -181,7 +181,14 @@ class LLMEngine:
         else:
             batch = [[r.last_token_id] for r in requests]
         starts = [r.num_computed_tokens for r in requests]
-        tables = [self.scheduler.block_tables[r.request_id] for r in requests]
+        # Only the blocks covering positions [0, start + new). A request's table holds
+        # its whole prompt from admission, so passing all of it would make an early
+        # prefill chunk gather and attend over K/V it cannot see yet.
+        block_size = self.scheduler.block_size
+        tables = [
+            self.scheduler.block_tables[r.request_id][: -(-(start + len(tokens)) // block_size)]
+            for r, start, tokens in zip(requests, starts, batch)
+        ]
 
         logits = self.runner.execute(batch, starts, tables)[:, -1, :]
         for request, tokens in zip(requests, batch):

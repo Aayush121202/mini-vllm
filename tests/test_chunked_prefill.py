@@ -70,3 +70,33 @@ def test_interrupting_a_partial_prefill_leaks_nothing(tiny_model, action):  # no
     assert engine.scheduler._prefilling is None
     engine.scheduler.prefix_cache.evict(engine.runner.cache.num_blocks)
     assert engine.runner.cache.allocator.num_used == 0
+
+
+def test_prefill_chunks_see_only_the_blocks_they_cover(tiny_model):  # noqa: F811
+    """Each step's padded context is the blocks covering start + new tokens, not the
+    whole table the request was given at admission, and greedy output is unchanged."""
+    prompt = [(7 * i) % 64 for i in range(30)]  # 8 blocks of 4
+    reference = make_engine(tiny_model, None)
+    reference.add_request("a", prompt, params())
+    expected = drain(reference)
+
+    engine = make_engine(tiny_model, 7)
+    seen = []  # (start, new tokens, padded context, blocks the request holds)
+    execute = engine.runner.execute
+
+    def record(token_ids, starts, tables, **kwargs):
+        held = len(engine.scheduler.block_tables["a"])
+        seen.append((starts[0], len(token_ids[0]), max(map(len, tables)) * 4, held))
+        return execute(token_ids, starts, tables, **kwargs)
+
+    engine.runner.execute = record
+    engine.add_request("a", prompt, params())
+    assert drain(engine) == expected
+
+    chunks = [s for s in seen if s[1] > 1]
+    assert [(start, new) for start, new, _, _ in chunks] == [
+        (0, 7), (7, 7), (14, 7), (21, 7), (28, 2)
+    ]
+    for start, new, padded, _ in seen:
+        assert padded == -(-(start + new) // 4) * 4
+    assert chunks[0][2] < chunks[0][3] * 4, "test did not exercise truncation"

@@ -118,3 +118,21 @@ def test_prefix_cache_does_not_change_output(model_path):
     assert on.scheduler.num_cached_tokens > 0, "test did not exercise the prefix cache"
     assert off.scheduler.num_cached_tokens == 0
     assert actual == expected
+
+
+def test_chunked_prefill_does_not_change_greedy_output(model_path):
+    """A prompt prefilled in chunks, each seeing only the blocks it covers, must produce
+    the same greedy tokens as prefilling it in one pass."""
+    params = SamplingParams(temperature=0.0, max_tokens=20, stop_token_ids=[])
+    prompts = [SHARED_PREFIX * 4 + "Summarise the above in one sentence."]
+
+    results = []
+    for chunk in (None, 64):
+        engine = LLMEngine(
+            model_path, device="cpu", dtype="float32", num_blocks=128,
+            prefill_chunk_tokens=chunk, enable_prefix_cache=False,
+        )
+        assert len(engine.encode(prompts[0], chat=False)) > 2 * 64, "too short to chunk"
+        submit(engine, prompts, params)
+        results.append(drain(engine))
+    assert results[0] == results[1]
