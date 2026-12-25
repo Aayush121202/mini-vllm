@@ -224,15 +224,22 @@ def run_serving(args, static: bool, engine: LLMEngine | None = None) -> dict:
     engine.scheduler.static_batching = static
     lengths = make_lengths(rng, args.num_requests, args.max_tokens, args.uniform_lengths)
 
+    def prompt_words(i: int) -> int:
+        # A few long prompts in short traffic is what stalls everyone else's decoding.
+        if args.long_every and i % args.long_every == args.long_every - 1:
+            return args.long_prompt_words
+        return args.prompt_words
+
     arrivals, clock = [], 0.0
     for i in range(args.num_requests):
         clock += rng.expovariate(args.rate)
-        arrivals.append((clock, f"r{i}", make_prompt(rng, args.prompt_words), lengths[i]))
+        arrivals.append((clock, f"r{i}", make_prompt(rng, prompt_words(i)), lengths[i]))
 
     submitted: dict[str, float] = {}
     first_token: dict[str, float] = {}
     last_token: dict[str, float] = {}
     counts: dict[str, int] = {}
+    gaps: list[float] = []  # time between consecutive tokens of one request
 
     # Warm up on its own prompts. Without this the first trial pays kernel compilation
     # inside the measurement, and TTFT p50 has been seen to move more than 10x between
@@ -260,6 +267,8 @@ def run_serving(args, static: bool, engine: LLMEngine | None = None) -> dict:
         for output in engine.step():
             now = time.perf_counter() - start
             first_token.setdefault(output.request_id, now)
+            if output.request_id in last_token:
+                gaps.append(now - last_token[output.request_id])
             last_token[output.request_id] = now
             counts[output.request_id] = counts.get(output.request_id, 0) + len(
                 output.new_token_ids
@@ -271,6 +280,7 @@ def run_serving(args, static: bool, engine: LLMEngine | None = None) -> dict:
         "tpot": [
             (last_token[r] - first_token[r]) / max(1, counts[r] - 1) for r in submitted
         ],
+        "itl": gaps,
         "throughput": sum(counts.values()) / elapsed,
         "elapsed": elapsed,
         "preemptions": engine.scheduler.num_preemptions,
@@ -298,13 +308,16 @@ def serving(args) -> None:
 
     print(f"\n{args.num_requests} requests, Poisson arrivals at {args.rate}/s, "
           f"median of {args.trials}\n")
-    print("| scheduling | TTFT p50 | TTFT p99 | TPOT p50 | tokens/s |")
-    print("|---|---:|---:|---:|---:|")
+    print("| scheduling | TTFT p50 | TTFT p99 | TPOT p50 | ITL p99 | ITL max | "
+          "tokens/s |")
+    print("|---|---:|---:|---:|---:|---:|---:|")
     for label, r, _ in rows:
         print(
             f"| {label} | {percentile(r['ttft'], 50) * 1000:.0f} ms | "
             f"{percentile(r['ttft'], 99) * 1000:.0f} ms | "
-            f"{percentile(r['tpot'], 50) * 1000:.1f} ms | {r['throughput']:.1f} |"
+            f"{percentile(r['tpot'], 50) * 1000:.1f} ms | "
+            f"{percentile(r['itl'], 99) * 1000:.1f} ms | "
+            f"{max(r['itl'], default=float('nan')) * 1000:.1f} ms | {r['throughput']:.1f} |"
         )
     spread = [
         f"{label} p50 {min(percentile(t['ttft'], 50) for t in ts) * 1000:.0f}"
@@ -374,6 +387,11 @@ def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=32)
     parser.add_argument("--prompt-words", type=int, default=24)
     parser.add_argument("--prefix-words", type=int, default=200)
+    parser.add_argument(
+        "--long-every", type=int, default=0,
+        help="serving mode: make every Nth prompt long (0 = never)",
+    )
+    parser.add_argument("--long-prompt-words", type=int, default=1000)
     parser.add_argument("--rate", type=float, default=4.0, help="arrivals per second")
     parser.add_argument("--num-blocks", type=int, default=1024)
     parser.add_argument("--block-size", type=int, default=16)
