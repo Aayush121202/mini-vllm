@@ -120,7 +120,7 @@ class LLMEngine:
         max_num_seqs: int = 32,
         static_batching: bool = False,
         enable_prefix_cache: bool = True,
-        prefill_chunk_tokens: int | None = 256,
+        prefill_chunk_tokens: int | None = 512,
     ) -> None:
         path = resolve_model_path(model_path)
         self.config = ModelConfig.from_json(path)

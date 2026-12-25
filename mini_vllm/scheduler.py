@@ -39,7 +39,7 @@ class Scheduler:
         enable_prefix_cache: bool = True,
         max_consecutive_prefills: int = 4,
         max_seq_len: int | None = None,
-        prefill_chunk_tokens: int | None = 256,
+        prefill_chunk_tokens: int | None = 512,
     ) -> None:
         self.cache = cache
         self.block_size = cache.block_size

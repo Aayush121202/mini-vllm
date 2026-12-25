@@ -2,7 +2,7 @@
 
 A small LLM inference server written from scratch to understand how systems like vLLM work. It has a paged KV cache, continuous batching, prefix caching, and an OpenAI-compatible streaming API, in about 1,600 lines of Python. PyTorch handles the matmuls; the memory management, scheduling, batching and streaming are my own code.
 
-Model: Qwen2.5-0.5B-Instruct. Tested on Apple M5 (MPS) and NVIDIA T4 (CUDA).
+Model: Qwen2.5-0.5B-Instruct. Tested on Apple M5 (MPS), NVIDIA T4 and NVIDIA L4 (CUDA).
 
 ## Overview
 
@@ -22,7 +22,7 @@ Model: Qwen2.5-0.5B-Instruct. Tested on Apple M5 (MPS) and NVIDIA T4 (CUDA).
 
 **Continuous batching.** Scheduling is redone every iteration. A request that finishes frees its slot immediately, and a new arrival joins the next forward pass.
 
-**Chunked prefill.** A long prompt is prefilled in chunks (256 tokens by default, `--prefill-chunk-tokens`) with decode steps in between, so it cannot stall the requests already generating.
+**Chunked prefill.** A long prompt is prefilled in chunks (512 tokens by default, `--prefill-chunk-tokens`) with decode steps in between, so it cannot stall the requests already generating. That is not free: each chunk is its own forward pass, so a long prompt's first token comes later. See [Chunked prefill](#chunked-prefill) for what it costs and when it helps.
 
 **Prefix caching.** Each full block gets a chained hash, so requests sharing a prompt prefix reuse the same blocks. The allocator's refcounts make the sharing safe.
 
@@ -30,7 +30,7 @@ One design rule ties these together: attention never allocates cache memory. It 
 
 ## Results
 
-16 concurrency slots, fp16, every figure a median of 3 warmed runs. Reproduce with `bench/benchmark.py`.
+16 concurrency slots, fp16, every figure a median of 3 warmed runs. Reproduce with `bench/benchmark.py`. The L4 figures come from commit `e5ed6b0` on a GCP `g2-standard-4` (one L4); the M5 and T4 figures predate the latest scheduler changes.
 
 ### Latency under load
 
@@ -45,6 +45,32 @@ One design rule ties these together: attention never allocates cache memory. It 
 
 Median time-to-first-token improves 19.8x on the M5 and 24.7x on the T4, because a new request joins the next forward pass instead of waiting for the running batch to drain. Per-token latency (TPOT) is slightly worse with continuous batching on both, since new prefills are interleaved with decoding. Chunked prefill has since been added to bound that stall; these figures predate it.
 
+### Chunked prefill
+
+L4, float16. 40 requests with Poisson arrivals, every 6th prompt about 1,580 tokens and the rest about 26, 32 concurrency slots, median of 3:
+
+```bash
+python bench/benchmark.py serving --rate R --num-requests 40 --long-every 6 \
+    --long-prompt-words 1500 --prefill-chunk-tokens C --dtype float16
+```
+
+Each run measures chunked and unchunked prefill back to back on one engine, so each chunk size has its own unchunked row.
+
+| arrivals | prefill | TTFT p50 | TTFT p99 | ITL p99 | ITL max |
+|---|---|---:|---:|---:|---:|
+| 1/s | chunks of 256 | 34 ms | 427 ms | 66.8 ms | 98.6 ms |
+| 1/s | unchunked, same run | 34 ms | 42 ms | 69.4 ms | 107.0 ms |
+| 1/s | chunks of 512 | 33 ms | 228 ms | 65.3 ms | 97.2 ms |
+| 1/s | unchunked, same run | 33 ms | 42 ms | 65.3 ms | 97.4 ms |
+| 2/s | chunks of 256 | 34 ms | 443 ms | 75.2 ms | 131.2 ms |
+| 2/s | unchunked, same run | 33 ms | 65 ms | 74.5 ms | 108.6 ms |
+| 2/s | chunks of 512 | 33 ms | 237 ms | 73.1 ms | 97.7 ms |
+| 2/s | unchunked, same run | 33 ms | 42 ms | 74.5 ms | 111.0 ms |
+
+On the L4, chunking showed no stall benefit at these loads. The worst gap between two tokens (ITL max) was 97 to 131 ms chunked and 97 to 111 ms unchunked: an unchunked 1,580-token prefill costs about as much as one decode step here, so there is no stall to break up. Chunking does delay long prompts' first token. TTFT p99 rose from 42 to 65 ms unchunked to 228 to 237 ms with 512-token chunks and 427 to 443 ms with 256, because each chunk is a separate forward pass with a decode step in between. Median TTFT and throughput did not change.
+
+Chunking pays off where a long prefill is slow compared with a decode step. On the M5 in fp16, at 2 arrivals/s with 256-token chunks, five trials alternating chunked and unchunked on one engine gave an ITL max of 73 to 305 ms chunked against 300 to 476 ms unchunked, lower in every pair. M5 runs vary about 2x from run to run, and these predate a fix that stopped early chunks from attending over the whole prompt's blocks. The default is 512 tokens because it halves the first-token delay of 256 on the L4.
+
 ### Offline throughput
 
 64 requests, output lengths 17 to 64 tokens (mean 39).
@@ -55,15 +81,15 @@ Median time-to-first-token improves 19.8x on the M5 and 24.7x on the T4, because
        src="bench/results/throughput-light.png">
 </picture>
 
-| engine | M5 tokens/s | T4 tokens/s |
-|---|---:|---:|
-| mini-vllm, continuous | 400.2 | 354.9 |
-| mini-vllm, static | 336.6 | 281.5 |
-| HuggingFace `generate()`, batched | 381.8 | 349.4 |
+| engine | M5 tokens/s | T4 tokens/s | L4 tokens/s |
+|---|---:|---:|---:|
+| mini-vllm, continuous | 400.2 | 354.9 | 312.0 |
+| mini-vllm, static | 336.6 | 281.5 | 243.5 |
+| HuggingFace `generate()`, batched | 381.8 | 349.4 | 307.9 |
 
-Continuous batching is 1.19x faster than static on the M5 and 1.26x on the T4. A static batch runs until its longest member finishes, so it spends extra forward passes (310 vs 245) on slots that have already finished.
+Continuous batching is 1.19x faster than static on the M5, 1.26x on the T4 and 1.28x on the L4. A static batch runs until its longest member finishes, so it spends extra forward passes (310 vs 245) on slots that have already finished.
 
-Against HuggingFace it is a tie (1.05x and 1.02x). On raw offline throughput this engine matches the existing library; paged memory and mid-flight admission come on top. HuggingFace is capped at the same batch size, since giving one side a bigger memory budget would not be a fair comparison.
+Against HuggingFace it is a tie (1.05x, 1.02x and 1.01x). On raw offline throughput this engine matches the existing library; paged memory and mid-flight admission come on top. HuggingFace is capped at the same batch size, since giving one side a bigger memory budget would not be a fair comparison.
 
 Throughput on the T4 as the concurrency limit grows:
 
@@ -86,6 +112,8 @@ There is no gap at one slot (nothing to batch) or at 64 (every request fits in o
 | T4 | off | 35 ms | 29 ms | 0 |
 
 On the M5, warm TTFT is 1.66x faster. On the T4 there is no latency gain (0.98x). My guess is that a 317-token prefill on a 0.5B model takes only a few milliseconds on a T4, so fixed per-step overhead dominates and skipping the prefix saves almost nothing. I have not verified this. The mechanism works on both devices (2,128 tokens reused, outputs identical to the uncached run). The 408 ms cold request on the T4 is likely one-time CUDA warmup; I haven't isolated it.
+
+The L4 shows the same picture with the benchmark's defaults (16 requests sharing a 213-token prefix, float16): warm TTFT was 33 ms with the cache and 33 ms without (1.01x), with 3,120 tokens reused. The first request took 439 ms with the cache on and 34 ms with it off; the cache-on run goes first, so this again looks like CUDA warmup rather than the cache.
 
 ### Notes
 
@@ -141,8 +169,8 @@ while engine.has_unfinished_requests():
 ## Tests
 
 ```bash
-pytest -m 'not slow'  # 69 fast tests: allocator, scheduler, sampler, detokenizer, server errors
-pytest -m slow    # 28 more against real weights (~1GB download on first run)
+pytest -m 'not slow'  # 70 fast tests: allocator, scheduler, sampler, detokenizer, server errors
+pytest -m slow    # 29 more against real weights (~1GB download on first run)
 ```
 
 The T4 results in this README predate the latest scheduler changes. The most important ones:
@@ -156,6 +184,8 @@ The T4 results in this README predate the latest scheduler changes. The most imp
 | `test_greedy_decode_matches_hf` | 32 greedy tokens match HuggingFace exactly |
 | `test_eviction_skips_blocks_a_request_still_holds` | Eviction never frees memory a live sequence uses |
 | `test_stop_string_straddling_a_token_boundary` | Stop strings spanning two tokens are still caught |
+
+bf16 isn't batch-invariant. On an L4, `test_accelerator_batch_invariance` fails in bf16, on the current code and on the version before chunked prefill alike. Batching moved logits by up to 0.94, and at one token a 0.125 lead, one bf16 step at that magnitude, became an exact tie, so greedy decoding picked the other token. The test passes in fp16 (logits moved by at most 0.07) and fp32 (at most 0.00004). The accelerator tests therefore run in fp16 on CUDA, where the test can still catch a real batching bug.
 
 ## Limitations and roadmap
 

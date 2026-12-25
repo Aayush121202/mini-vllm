@@ -290,7 +290,7 @@ def main() -> None:
     parser.add_argument("--max-num-seqs", type=int, default=32)
     parser.add_argument("--no-prefix-cache", action="store_true")
     parser.add_argument(
-        "--prefill-chunk-tokens", type=int, default=256,
+        "--prefill-chunk-tokens", type=int, default=512,
         help="prompt tokens to prefill between decode steps (0 disables chunking)",
     )
     args = parser.parse_args()
