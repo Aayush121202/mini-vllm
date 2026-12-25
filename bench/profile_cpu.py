@@ -55,8 +55,7 @@ EXTRA = {
     "model": "the model's own forward around the decoder stack and lm_head",
     "decoder stack": "the loop over layers",
     "layer": "a decoder layer outside its attention, MLP and norms: the residual adds",
-    "attention": "an attention block outside the labelled pieces: reshapes, RoPE "
-                 "application, transposes",
+    "attention": "an attention block outside the labelled pieces: reshapes, transposes",
     WAIT: "sampled.tolist(): the host blocked until the GPU finishes the step",
 }
 
