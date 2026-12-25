@@ -1,0 +1,74 @@
+"""bench/profile_cpu.py: the timers nest correctly, the parts add up, nothing is left wrapped."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import time
+from pathlib import Path
+
+import pytest
+from test_server_fast import tiny_model  # noqa: F401 - fixture
+
+import mini_vllm.engine as engine_mod
+import mini_vllm.model as model_mod
+
+SCRIPT = Path(__file__).resolve().parent.parent / "bench" / "profile_cpu.py"
+
+
+@pytest.fixture(scope="module")
+def prof():
+    spec = importlib.util.spec_from_file_location("profile_cpu", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_timers_charge_self_time(prof):
+    timers = prof.Timers()
+
+    def inner():
+        time.sleep(0.02)
+
+    def outer():
+        time.sleep(0.01)
+        timed_inner()
+
+    timed_inner = timers.wrap("inner", inner)
+    timers.wrap("outer", outer)()
+    assert timers.self_ns["inner"] == pytest.approx(20e6, rel=0.5)
+    assert timers.self_ns["outer"] == pytest.approx(10e6, rel=0.5)  # inner not counted twice
+    assert timers.calls == {"inner": 1, "outer": 1}
+
+
+def test_parts_add_up_and_nothing_stays_wrapped(prof, tiny_model):  # noqa: F811
+    before = (model_mod.F, model_mod.repeat_kv, engine_mod.build_attn_metadata)
+    args = argparse.Namespace(
+        model=tiny_model, device="cpu", dtype="float32", block_size=4,
+        warmup=1, steps=3, profile_steps=2, seed=0,
+    )
+    r = prof.profile_config(args, batch=3, context=20, trace_dir=None)
+
+    parts = r["timer_self_us"]
+    for label in ("engine step", "scheduler", "execute", "attn_metadata", "model",
+                  "decoder stack", "layer", "attention", "qkv_proj", "kv_write", "kv_gather",
+                  "gqa_expand", "sdpa", "o_proj", "mlp", "norm", "rope", "embed", "lm_head",
+                  "sampling", prof.WAIT):
+        assert parts.get(label, 0) > 0, label
+    calls = r["timer_calls_per_step"]
+    layers = json.loads((Path(tiny_model) / "config.json").read_text())["num_hidden_layers"]
+    assert calls["layer"] == calls["attention"] == calls["mlp"] == layers
+    assert calls["qkv_proj"] == 3 * layers and calls["norm"] == 2 * layers + 1
+    assert calls["engine step"] == calls[prof.WAIT] == 1
+    # The self times are the timed step, less the bit of decode_step around engine.step.
+    assert sum(parts.values()) <= r["timed_step_us"]
+    assert sum(parts.values()) >= 0.5 * r["timed_step_us"]
+
+    p = r["profiler"]
+    assert p["step_us"] > 0
+    assert p["accounted_us"] == pytest.approx(p["step_us"], rel=0.1)
+    assert p["by_label_us"]["sdpa"]["aten"] > 0
+    assert "| b3 l20 |" in prof.report([r], "test cpu")
+
+    assert (model_mod.F, model_mod.repeat_kv, engine_mod.build_attn_metadata) == before
