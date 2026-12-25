@@ -233,6 +233,7 @@ def make_engine(args, batch: int, context: int, steps: int) -> tuple[LLMEngine, 
         args.model, device=args.device, dtype=args.dtype,
         num_blocks=batch * blocks_per_seq + 8, block_size=args.block_size,
         max_num_seqs=batch, enable_prefix_cache=False,
+        cuda_graphs=getattr(args, "cuda_graphs", False),
     )
     rng = random.Random(args.seed)
     vocab = engine.config.vocab_size
@@ -252,6 +253,11 @@ def make_engine(args, batch: int, context: int, steps: int) -> tuple[LLMEngine, 
     generated = [r.num_tokens - r.num_prompt_tokens for r in sched.running]
     if len(generated) != batch or any(g != 1 for g in generated):
         raise RuntimeError("cache fill did not leave every request with exactly one token")
+    graphs = engine.runner.graphs
+    if graphs is not None:
+        # Capture every bucket the measured steps will touch now, so none lands in a
+        # timed step. A decode at context c covers c + 1 tokens.
+        graphs.capture([batch], range(prompt_len + 1, prompt_len + steps + 2))
     return engine, prompt_len
 
 
@@ -289,7 +295,8 @@ def profile_config(args, batch: int, context: int, trace_dir: Path | None) -> di
             sync(device)
             prof.step()
     per_label, busy = attribute(prof.events(), on_gpu)
-    if on_gpu and busy == 0:
+    graphs = engine.runner.graphs
+    if on_gpu and busy == 0 and graphs is None:
         raise RuntimeError("profiler recorded no CUDA kernels; attribution would be empty")
     if trace_dir is not None:
         prof.export_chrome_trace(str(trace_dir / f"decode_b{batch}_l{context}.json"))
@@ -314,7 +321,17 @@ def profile_config(args, batch: int, context: int, trace_dir: Path | None) -> di
         "peak_extra_mib": peak_extra,
         "top_ops": [[name, t / n] for name, t in top],
         "timing": "gpu kernels" if on_gpu else "cpu self time (plumbing check only)",
+        "cuda_graphs": graphs is not None,
     }
+    if graphs is not None:
+        st = graphs.stats
+        result["graphs"] = {
+            "captures": st.captures,
+            "capture_seconds": st.capture_seconds,
+            "buckets": sorted(st.buckets),
+            "padded_row_share": st.padded_rows / max(1, st.real_rows + st.padded_rows),
+            "padded_block_share": st.padded_blocks / max(1, st.real_blocks + st.padded_blocks),
+        }
     del engine
     if on_gpu:
         torch.cuda.empty_cache()
@@ -331,7 +348,43 @@ def categories(r: dict) -> dict[str, float]:
     return out
 
 
+def graph_report(results: list[dict]) -> str:
+    """Graph replays run no Python, so the labelled ranges never fire: only totals."""
+    lines = [
+        f"{results[0]['device']}; CUDA-graph decode; timing: {results[0]['timing']}",
+        "",
+        "Milliseconds per decode step. Kernel busy is all kernels the profiler saw during",
+        "replay (0 if it records none inside graphs); GPU idle is step minus busy.",
+        "",
+        (
+            "| batch | context | step | tok/s | kernel busy | GPU idle "
+            "| bucket (batch x blocks) | padded keys | peak extra |"
+        ),
+        "|---:|---:|---:|---:|---:|---:|---|---:|---:|",
+    ]
+    for r in results:
+        step, busy, g = r["step_us"], r["busy_us"], r["graphs"]
+        buckets = ", ".join(f"{b}x{c}" for b, c in g["buckets"])
+        lines.append(
+            f"| {r['batch']} | {r['context']} | {step / 1000:.2f} | "
+            f"{r['batch'] / (step / 1e6):.0f} | {busy / 1000:.2f} ({100 * busy / step:.0f}%) | "
+            f"{max(0.0, step - busy) / 1000:.2f} | {buckets} | "
+            f"{100 * g['padded_block_share']:.0f}% | {r['peak_extra_mib']:.0f} MiB |"
+        )
+    lines += ["", "Spread (min-max ms) and captures:", ""]
+    for r in results:
+        g = r["graphs"]
+        lines.append(
+            f"- b{r['batch']} l{r['context']}: {r['step_us_min'] / 1000:.2f}-"
+            f"{r['step_us_max'] / 1000:.2f} ms; {g['captures']} capture(s), "
+            f"{g['capture_seconds']:.2f} s"
+        )
+    return "\n".join(lines)
+
+
 def report(results: list[dict]) -> str:
+    if results[0].get("cuda_graphs"):
+        return graph_report(results)
     lines = [
         f"{results[0]['device']}; timing: {results[0]['timing']}",
         "",
@@ -396,6 +449,7 @@ def main() -> None:
     parser.add_argument("--profile-steps", type=int, default=5)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None, help="directory for results.json and traces")
+    parser.add_argument("--cuda-graphs", action="store_true", help="replay decodes as graphs")
     args = parser.parse_args()
 
     out = Path(args.out) if args.out else None

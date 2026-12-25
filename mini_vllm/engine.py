@@ -14,6 +14,7 @@ import torch
 
 from mini_vllm.cache import PagedKVCache, build_attn_metadata
 from mini_vllm.config import ModelConfig, parse_dtype
+from mini_vllm.cuda_graphs import DecodeGraphs
 from mini_vllm.model import build_model, resolve_model_path
 from mini_vllm.request import Request, RequestOutput, SamplingParams
 from mini_vllm.sampler import Sampler
@@ -21,6 +22,7 @@ from mini_vllm.scheduler import Scheduler
 
 DEFAULT_NUM_BLOCKS = 1024
 DEFAULT_BLOCK_SIZE = 16
+DEFAULT_GRAPH_MAX_CONTEXT = 4096
 
 
 def get_device(spec: str | torch.device = "auto") -> torch.device:
@@ -52,6 +54,10 @@ class ModelRunner:
         dtype: str | torch.dtype = "auto",
         num_blocks: int = DEFAULT_NUM_BLOCKS,
         block_size: int = DEFAULT_BLOCK_SIZE,
+        *,
+        cuda_graphs: bool = False,
+        max_batch: int = 32,
+        graph_max_context: int = DEFAULT_GRAPH_MAX_CONTEXT,
     ) -> None:
         self.config = config
         self.device = get_device(device)
@@ -66,6 +72,16 @@ class ModelRunner:
             dtype=self.dtype,
             device=self.device,
         )
+        # Decode steps up to max_batch rows and graph_max_context tokens replay a CUDA
+        # graph; everything else, prefill included, runs eagerly.
+        self.graphs: DecodeGraphs | None = None
+        if cuda_graphs:
+            if self.device.type != "cuda":
+                raise ValueError(f"cuda_graphs needs a CUDA device, not {self.device}")
+            self.graphs = DecodeGraphs(
+                self.model, self.cache, max_batch=max_batch,
+                max_context_tokens=graph_max_context,
+            )
 
     def __repr__(self) -> str:
         mib = self.cache.num_blocks * self.cache.bytes_per_block / 1024**2
@@ -94,6 +110,14 @@ class ModelRunner:
         if any(len(t) != num_new for t in token_ids):
             raise ValueError("all rows in a batch must contribute the same number of tokens")
 
+        if (
+            self.graphs is not None
+            and num_new == 1
+            and last_token_only
+            and self.graphs.supports(len(token_ids), max(len(t) for t in block_tables))
+        ):
+            return self.graphs.run(token_ids, start_positions, block_tables).unsqueeze(1)
+
         input_ids = torch.tensor(token_ids, dtype=torch.long, device=self.device)
         md = build_attn_metadata(
             block_tables=block_tables,
@@ -121,11 +145,13 @@ class LLMEngine:
         static_batching: bool = False,
         enable_prefix_cache: bool = True,
         prefill_chunk_tokens: int | None = 512,
+        cuda_graphs: bool = False,
     ) -> None:
         path = resolve_model_path(model_path)
         self.config = ModelConfig.from_json(path)
         self.runner = ModelRunner(
-            self.config, device=device, dtype=dtype, num_blocks=num_blocks, block_size=block_size
+            self.config, device=device, dtype=dtype, num_blocks=num_blocks,
+            block_size=block_size, cuda_graphs=cuda_graphs, max_batch=max_num_seqs,
         )
         self.scheduler = Scheduler(
             self.runner.cache,

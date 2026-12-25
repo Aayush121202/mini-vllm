@@ -37,6 +37,7 @@ def build_engine(args, **overrides) -> LLMEngine:
         "block_size": args.block_size,
         "max_num_seqs": args.max_num_seqs,
         "prefill_chunk_tokens": args.prefill_chunk_tokens or None,
+        "cuda_graphs": args.cuda_graphs,
     }
     kwargs.update(overrides)
     return LLMEngine(args.model, **kwargs)
@@ -412,6 +413,9 @@ def main() -> None:
     parser.add_argument(
         "--prefill-chunk-tokens", type=int, default=512,
         help="prompt tokens to prefill between decode steps (0 disables chunking)",
+    )
+    parser.add_argument(
+        "--cuda-graphs", action="store_true", help="replay decode steps as CUDA graphs",
     )
     parser.add_argument("--rate", type=float, default=4.0, help="arrivals per second")
     parser.add_argument("--num-blocks", type=int, default=1024)
