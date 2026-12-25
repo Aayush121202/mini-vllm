@@ -5,8 +5,9 @@ that finishes at step 40 frees its slot at step 40, and a request that arrives a
 joins the very next forward pass -- it does not wait for the rest of the batch to drain.
 That is the entire idea, and it is where almost all of the throughput comes from.
 
-Each step is either one prefill or a decode over every running request. Batched and
-chunked prefill are deliberately not implemented; see the README.
+Each step is either one prefill chunk or a decode over every request that is past its
+prefill. Long prompts are cut into chunks, with decode steps in between, so one prompt
+cannot stall everybody else. Batched prefill is not implemented; see the README.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ class SchedulerOutput:
     requests: list[Request]
     is_prefill: bool
     preempted: list[Request] = field(default_factory=list)
+    num_prefill_tokens: int = 0  # length of this step's chunk, when is_prefill
 
     def __bool__(self) -> bool:
         return bool(self.requests)
@@ -37,6 +39,7 @@ class Scheduler:
         enable_prefix_cache: bool = True,
         max_consecutive_prefills: int = 4,
         max_seq_len: int | None = None,
+        prefill_chunk_tokens: int | None = 256,
     ) -> None:
         self.cache = cache
         self.block_size = cache.block_size
@@ -46,6 +49,13 @@ class Scheduler:
         # Bounds how long a burst of arrivals can hold up the running requests.
         self.max_consecutive_prefills = max_consecutive_prefills
         self._consecutive_prefills = 0
+        if prefill_chunk_tokens is not None and prefill_chunk_tokens < 1:
+            raise ValueError("prefill_chunk_tokens must be >= 1 or None")
+        # Token budget for prefill between two decode steps. None disables chunking.
+        self.prefill_chunk_tokens = prefill_chunk_tokens
+        self._prefilled_tokens = 0
+        # The admitted request whose prompt is only partly in the cache, if any.
+        self._prefilling: Request | None = None
         # Longest KV sequence one request can ever hold, even with the pool to itself.
         self.max_seq_len = min(cache.capacity_tokens, max_seq_len or cache.capacity_tokens)
         self.prefix_cache = (
@@ -93,6 +103,8 @@ class Scheduler:
         self.waiting = deque(r for r in self.waiting if r.request_id != request_id)
 
     def finish(self, request: Request) -> None:
+        if request is self._prefilling:
+            self._prefilling = None
         if request in self.running:
             self.running.remove(request)
         blocks = self.block_tables.pop(request.request_id, [])
@@ -113,26 +125,48 @@ class Scheduler:
             self._wave_open = True  # previous wave drained; a new one may form
 
         # Static batching is exempt: it has to fill its wave before the first decode.
+        budget = self.prefill_chunk_tokens
         owes_decode = (
             not self.static_batching
-            and bool(self.running)
-            and self._consecutive_prefills >= self.max_consecutive_prefills
+            and bool(self._decodable())
+            and (
+                self._consecutive_prefills >= self.max_consecutive_prefills
+                or (budget is not None and self._prefilled_tokens >= budget)
+            )
         )
-        admitted = None if owes_decode else self._try_admit()
-        if admitted is not None:
-            self._consecutive_prefills += 1
-            return SchedulerOutput([admitted], is_prefill=True)
+        if not owes_decode:
+            # Finish the prompt in progress before admitting another one.
+            request = self._prefilling or self._try_admit()
+            if request is not None:
+                return self._prefill_step(request)
 
-        self._consecutive_prefills = 0
         preempted = self._make_room()
-        if not self.running:
+        decodable = self._decodable()
+        if not decodable:
             return SchedulerOutput([], is_prefill=False, preempted=preempted)
+        self._consecutive_prefills = 0
+        self._prefilled_tokens = 0
         # First decode of the wave seals it: under static batching nothing joins from
         # here until the whole batch has finished.
         self._wave_open = False
-        return SchedulerOutput(list(self.running), is_prefill=False, preempted=preempted)
+        return SchedulerOutput(decodable, is_prefill=False, preempted=preempted)
 
     # -- internals -----------------------------------------------------------------
+
+    def _decodable(self) -> list[Request]:
+        return [r for r in self.running if r is not self._prefilling]
+
+    def _prefill_step(self, request: Request) -> SchedulerOutput:
+        remaining = request.num_uncomputed_tokens
+        chunk = remaining
+        budget = self.prefill_chunk_tokens
+        if budget is not None:
+            left = budget - self._prefilled_tokens
+            chunk = min(remaining, left if left > 0 else budget)
+        self._consecutive_prefills += 1
+        self._prefilled_tokens += chunk
+        self._prefilling = request if chunk < remaining else None
+        return SchedulerOutput([request], is_prefill=True, num_prefill_tokens=chunk)
 
     def _try_admit(self) -> Request | None:
         if not self.waiting:
@@ -216,6 +250,8 @@ class Scheduler:
 
     def _preempt(self, request: Request) -> None:
         self.cache.allocator.free(self.block_tables.pop(request.request_id, []))
+        if request is self._prefilling:
+            self._prefilling = None
         request.num_computed_tokens = 0  # everything must be recomputed
         request.status = RequestStatus.PREEMPTED
         self.waiting.appendleft(request)

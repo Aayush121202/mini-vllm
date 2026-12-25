@@ -22,6 +22,8 @@ Model: Qwen2.5-0.5B-Instruct. Tested on Apple M5 (MPS) and NVIDIA T4 (CUDA).
 
 **Continuous batching.** Scheduling is redone every iteration. A request that finishes frees its slot immediately, and a new arrival joins the next forward pass.
 
+**Chunked prefill.** A long prompt is prefilled in chunks (256 tokens by default, `--prefill-chunk-tokens`) with decode steps in between, so it cannot stall the requests already generating.
+
 **Prefix caching.** Each full block gets a chained hash, so requests sharing a prompt prefix reuse the same blocks. The allocator's refcounts make the sharing safe.
 
 One design rule ties these together: attention never allocates cache memory. It receives the cache and metadata as arguments, which is why the cache could move from contiguous to paged without touching `model.py`.
@@ -41,7 +43,7 @@ One design rule ties these together: attention never allocates cache memory. It 
 | continuous (T4) | 30 ms | 60 ms | 36.3 ms | 197.5 |
 | static (T4) | 741 ms | 1273 ms | 34.0 ms | 165.6 |
 
-Median time-to-first-token improves 19.8x on the M5 and 24.7x on the T4, because a new request joins the next forward pass instead of waiting for the running batch to drain. Per-token latency (TPOT) is slightly worse with continuous batching on both, since new prefills are interleaved with decoding. Chunked prefill is the planned fix.
+Median time-to-first-token improves 19.8x on the M5 and 24.7x on the T4, because a new request joins the next forward pass instead of waiting for the running batch to drain. Per-token latency (TPOT) is slightly worse with continuous batching on both, since new prefills are interleaved with decoding. Chunked prefill has since been added to bound that stall; these figures predate it.
 
 ### Offline throughput
 
@@ -139,7 +141,7 @@ while engine.has_unfinished_requests():
 ## Tests
 
 ```bash
-pytest -m 'not slow'  # 62 fast tests: allocator, scheduler, sampler, detokenizer, server errors
+pytest -m 'not slow'  # 69 fast tests: allocator, scheduler, sampler, detokenizer, server errors
 pytest -m slow    # 28 more against real weights (~1GB download on first run)
 ```
 
@@ -160,7 +162,6 @@ The T4 results in this README predate the latest scheduler changes. The most imp
 Not implemented yet:
 
 - **Fused paged-attention kernel (Triton).** The block gather is the main remaining overhead. FlashAttention-2 isn't an option on a T4, so this needs a custom kernel. Planned.
-- **Chunked prefill.** A long prompt stalls decoding for a step. The attention path already supports it (`start_pos > 0`), but the scheduler doesn't use it yet. Planned.
 - **Tensor parallelism.** Single-GPU only. Planned.
 - **CUDA graphs, batched prefill, swap-to-CPU, speculative decoding, quantisation.** Preempted requests are recomputed rather than swapped.
 

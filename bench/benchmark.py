@@ -36,6 +36,7 @@ def build_engine(args, **overrides) -> LLMEngine:
         "num_blocks": args.num_blocks,
         "block_size": args.block_size,
         "max_num_seqs": args.max_num_seqs,
+        "prefill_chunk_tokens": args.prefill_chunk_tokens or None,
     }
     kwargs.update(overrides)
     return LLMEngine(args.model, **kwargs)
@@ -217,11 +218,14 @@ def offline(args) -> None:
 # ------------------------------------------------------------------ serving mode
 
 
-def run_serving(args, static: bool, engine: LLMEngine | None = None) -> dict:
+def run_serving(
+    args, static: bool, engine: LLMEngine | None = None, chunked: bool = True
+) -> dict:
     rng = random.Random(args.seed)
     if engine is None:
         engine = build_engine(args, enable_prefix_cache=False, static_batching=static)
     engine.scheduler.static_batching = static
+    engine.scheduler.prefill_chunk_tokens = (args.prefill_chunk_tokens or None) if chunked else None
     lengths = make_lengths(rng, args.num_requests, args.max_tokens, args.uniform_lengths)
 
     def prompt_words(i: int) -> int:
@@ -299,8 +303,16 @@ def serving(args) -> None:
     print(repr(engine.runner))
 
     rows = []
-    for label, static in (("continuous", False), ("static", True)):
-        trials = [run_serving(args, static=static, engine=engine) for _ in range(args.trials)]
+    configs = (
+        ("continuous", False, True),
+        ("continuous, unchunked", False, False),
+        ("static", True, True),
+    )
+    for label, static, chunked in configs:
+        trials = [
+            run_serving(args, static=static, engine=engine, chunked=chunked)
+            for _ in range(args.trials)
+        ]
         # Median trial by TTFT p50 -- the metric being compared picks the representative
         # run, rather than cherry-picking a different trial per column.
         trials.sort(key=lambda t: percentile(t["ttft"], 50))
@@ -324,7 +336,7 @@ def serving(args) -> None:
         f"-{max(percentile(t['ttft'], 50) for t in ts) * 1000:.0f} ms"
         for label, _, ts in rows
     ]
-    ratio = percentile(rows[1][1]["ttft"], 50) / percentile(rows[0][1]["ttft"], 50)
+    ratio = percentile(rows[-1][1]["ttft"], 50) / percentile(rows[0][1]["ttft"], 50)
     print(f"\nmedian TTFT improvement = {ratio:.2f}x")
     print("across trials: " + ", ".join(spread))
 
@@ -392,6 +404,10 @@ def main() -> None:
         help="serving mode: make every Nth prompt long (0 = never)",
     )
     parser.add_argument("--long-prompt-words", type=int, default=1000)
+    parser.add_argument(
+        "--prefill-chunk-tokens", type=int, default=256,
+        help="prompt tokens to prefill between decode steps (0 disables chunking)",
+    )
     parser.add_argument("--rate", type=float, default=4.0, help="arrivals per second")
     parser.add_argument("--num-blocks", type=int, default=1024)
     parser.add_argument("--block-size", type=int, default=16)

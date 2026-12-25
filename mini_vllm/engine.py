@@ -120,6 +120,7 @@ class LLMEngine:
         max_num_seqs: int = 32,
         static_batching: bool = False,
         enable_prefix_cache: bool = True,
+        prefill_chunk_tokens: int | None = 256,
     ) -> None:
         path = resolve_model_path(model_path)
         self.config = ModelConfig.from_json(path)
@@ -132,6 +133,7 @@ class LLMEngine:
             static_batching=static_batching,
             enable_prefix_cache=enable_prefix_cache,
             max_seq_len=self.config.max_position_embeddings,
+            prefill_chunk_tokens=prefill_chunk_tokens,
         )
         self.sampler = Sampler()
         self._generators: dict[str, torch.Generator] = {}
@@ -161,18 +163,21 @@ class LLMEngine:
         return request_id
 
     def step(self) -> list[RequestOutput]:
-        """One forward pass: a prefill for one request, or a decode for all of them."""
+        """One forward pass: a prefill chunk for one request, or a decode for the rest.
+
+        Returns no output for a chunk that leaves part of the prompt still to run.
+        """
         scheduled = self.scheduler.schedule()
         if not scheduled:
             return []
 
         requests = scheduled.requests
         if scheduled.is_prefill:
-            # Everything not already in the cache: the whole prompt normally, prompt plus
-            # generated tokens when resuming a preempted request, and only the tail after
-            # a prefix-cache hit. A prefill step always schedules exactly one request.
+            # The next chunk of whatever is not yet cached: the prompt, plus generated
+            # tokens when resuming a preempted request. Always exactly one request.
             first = requests[0]
-            batch = [first.token_ids[first.num_computed_tokens :]]
+            start = first.num_computed_tokens
+            batch = [first.token_ids[start : start + scheduled.num_prefill_tokens]]
         else:
             batch = [[r.last_token_id] for r in requests]
         starts = [r.num_computed_tokens for r in requests]
@@ -182,6 +187,8 @@ class LLMEngine:
         for request, tokens in zip(requests, batch):
             request.num_computed_tokens += len(tokens)
         if scheduled.is_prefill:
+            if requests[0].num_uncomputed_tokens > 0:
+                return []  # more chunks to come, so there is nothing to sample yet
             self.scheduler.register_prefix(requests[0])
 
         sampled = self.sampler(
