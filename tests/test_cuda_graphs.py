@@ -129,6 +129,9 @@ def test_graph_replay_matches_eager(deep_tiny_model, dtype):  # noqa: F811
     fill(eager)
     fill(graphed)
     tokens, starts, tables = decode_inputs()
+    # Three steps take row 2 from position 14 to 16, past its four blocks: give every row
+    # a spare block so the tables cover every position the steps reach.
+    tables = [t + [spare] for t, spare in zip(tables, (10, 11, 12), strict=True)]
     for step in range(3):  # replay more than once, with the inputs changing
         want = eager.execute(tokens, starts, tables)[:, -1, :]
         got = graphed.execute(tokens, starts, tables)[:, -1, :]
