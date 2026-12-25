@@ -289,6 +289,10 @@ def main() -> None:
     parser.add_argument("--block-size", type=int, default=16)
     parser.add_argument("--max-num-seqs", type=int, default=32)
     parser.add_argument("--no-prefix-cache", action="store_true")
+    parser.add_argument(
+        "--prefill-chunk-tokens", type=int, default=512,
+        help="prompt tokens to prefill between decode steps (0 disables chunking)",
+    )
     args = parser.parse_args()
 
     import uvicorn
@@ -301,6 +305,7 @@ def main() -> None:
         block_size=args.block_size,
         max_num_seqs=args.max_num_seqs,
         enable_prefix_cache=not args.no_prefix_cache,
+        prefill_chunk_tokens=args.prefill_chunk_tokens or None,
     )
     engine.get_tokenizer()  # load before serving so the first request is not slow
     print(repr(engine.runner))

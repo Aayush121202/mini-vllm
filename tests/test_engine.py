@@ -77,7 +77,12 @@ def accel_engine(model_path):
     device = accelerator()
     if not device:
         pytest.skip("no accelerator available")
-    return LLMEngine(model_path, device=device, num_blocks=128)
+    # fp16 on CUDA rather than "auto", which picks bf16 on Ampere and newer. bf16 is not
+    # batch-invariant: on an L4, batching moved logits by up to ~0.9 and turned a
+    # one-ulp (0.125) lead into an exact tie, flipping a greedy token. The same test
+    # passes in fp16 and fp32, where it can actually detect a batching bug.
+    dtype = "float16" if device == "cuda" else "auto"
+    return LLMEngine(model_path, device=device, dtype=dtype, num_blocks=128)
 
 
 ACCEL_PROMPTS = ["The capital of France is", "Water boils at", "The opposite of hot is"]
