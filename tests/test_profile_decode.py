@@ -56,3 +56,6 @@ def test_instrumentation_is_undone(prof, tiny_model):  # noqa: F811
     assert (model_mod.F, model_mod.repeat_kv, engine_mod.build_attn_metadata) == before
     modules = [engine.sampler, model.lm_head, *model.modules()]
     assert not any("forward" in vars(m) for m in modules), "a wrapper was left behind"
+    assert "gather" not in vars(engine.runner.cache)
+    assert "write" not in vars(engine.runner.cache)
+    assert "schedule" not in vars(engine.scheduler)

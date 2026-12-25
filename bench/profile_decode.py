@@ -72,32 +72,38 @@ def _labelled(label, fn):
     return wrapper
 
 
-class _LabelledFunctional:
-    """Stands in for ``torch.nn.functional`` inside model.py, labelling only SDPA."""
+class _PatchedFunctional:
+    """Stands in for ``torch.nn.functional`` inside model.py, wrapping only SDPA."""
 
-    scaled_dot_product_attention = staticmethod(
-        _labelled("sdpa", torch_F.scaled_dot_product_attention)
-    )
+    def __init__(self, sdpa):
+        self.scaled_dot_product_attention = sdpa
 
     def __getattr__(self, name):
         return getattr(torch_F, name)
 
 
 @contextlib.contextmanager
-def instrumented(engine: LLMEngine):
-    """Wrap the model's pieces in profiler ranges; undo it all on exit."""
+def instrumented(engine: LLMEngine, wrap=_labelled, extra=()):
+    """Wrap the model's pieces with ``wrap(label, fn)``; undo it all on exit.
+
+    By default each piece becomes a profiler range. ``extra`` names further
+    ``(owner, attribute, label)`` methods to wrap the same way.
+    """
     model = engine.runner.model
     cache = engine.runner.cache
     restore = []
 
     def wrap_forward(module, label):
-        module.forward = _labelled(label, module.forward)
+        module.forward = wrap(label, module.forward)
         restore.append(lambda m=module: delattr(m, "forward"))
 
     def wrap_attr(owner, name, label):
+        own = name in vars(owner)  # a module function, not a method found on the class
         original = getattr(owner, name)
-        setattr(owner, name, _labelled(label, original))
-        restore.append(lambda: setattr(owner, name, original))
+        setattr(owner, name, wrap(label, original))
+        restore.append(
+            lambda: setattr(owner, name, original) if own else delattr(owner, name)
+        )
 
     try:
         wrap_attr(cache, "gather", "kv_gather")
@@ -106,7 +112,7 @@ def instrumented(engine: LLMEngine):
         wrap_attr(engine_mod, "build_attn_metadata", "attn_metadata")
         wrap_attr(engine.scheduler, "schedule", "scheduler")
         original_f = model_mod.F
-        model_mod.F = _LabelledFunctional()
+        model_mod.F = _PatchedFunctional(wrap("sdpa", torch_F.scaled_dot_product_attention))
         restore.append(lambda: setattr(model_mod, "F", original_f))
 
         wrap_forward(engine.sampler, "sampling")
@@ -122,6 +128,11 @@ def instrumented(engine: LLMEngine):
             wrap_forward(layer.mlp, "mlp")
             wrap_forward(layer.input_layernorm, "norm")
             wrap_forward(layer.post_attention_layernorm, "norm")
+        for owner, name, label in extra:
+            if name == "forward":
+                wrap_forward(owner, label)
+            else:
+                wrap_attr(owner, name, label)
         yield
     finally:
         for undo in reversed(restore):
@@ -180,6 +191,12 @@ def sync(device: torch.device) -> None:
         torch.mps.synchronize()
 
 
+def describe(engine: LLMEngine) -> str:
+    """Device and dtype; not the KV pool, which is sized per config."""
+    runner = engine.runner
+    return f"{engine_mod.describe_device(runner.device)}, {runner.dtype}"
+
+
 def decode_step(engine: LLMEngine, batch: int) -> None:
     scheduled = {}
     schedule = engine.scheduler.schedule
@@ -202,9 +219,12 @@ def decode_step(engine: LLMEngine, batch: int) -> None:
         )
 
 
-def profile_config(args, batch: int, context: int, trace_dir: Path | None) -> dict:
-    # +1: the profiler's own warm-up step, which is recorded and thrown away.
-    steps = args.warmup + args.steps + args.profile_steps + 1
+def make_engine(args, batch: int, context: int, steps: int) -> tuple[LLMEngine, int]:
+    """An engine with ``batch`` requests prefilled, each one token into decoding.
+
+    Room is left for ``steps`` more decode steps, centred on ``context`` tokens.
+    Returns the engine and the prompt length.
+    """
     # Centre the measured steps on the nominal context length.
     prompt_len = max(1, context - steps // 2)
     blocks_per_seq = math.ceil((prompt_len + steps + 1) / args.block_size)
@@ -213,7 +233,6 @@ def profile_config(args, batch: int, context: int, trace_dir: Path | None) -> di
         num_blocks=batch * blocks_per_seq + 8, block_size=args.block_size,
         max_num_seqs=batch, enable_prefix_cache=False,
     )
-    device = engine.runner.device
     rng = random.Random(args.seed)
     vocab = engine.config.vocab_size
     params = SamplingParams(temperature=0.0, max_tokens=steps + 8, stop_token_ids=[])
@@ -232,7 +251,14 @@ def profile_config(args, batch: int, context: int, trace_dir: Path | None) -> di
     generated = [r.num_tokens - r.num_prompt_tokens for r in sched.running]
     if len(generated) != batch or any(g != 1 for g in generated):
         raise RuntimeError("cache fill did not leave every request with exactly one token")
+    return engine, prompt_len
 
+
+def profile_config(args, batch: int, context: int, trace_dir: Path | None) -> dict:
+    # +1: the profiler's own warm-up step, which is recorded and thrown away.
+    steps = args.warmup + args.steps + args.profile_steps + 1
+    engine, prompt_len = make_engine(args, batch, context, steps)
+    device = engine.runner.device
     for _ in range(args.warmup):
         decode_step(engine, batch)
 
@@ -278,7 +304,7 @@ def profile_config(args, batch: int, context: int, trace_dir: Path | None) -> di
         "batch": batch,
         "context": context,
         "context_range": [prompt_len, prompt_len + steps],
-        "device": str(engine.runner),
+        "device": describe(engine),
         "step_us": step_us,
         "step_us_min": min(wall),
         "step_us_max": max(wall),
