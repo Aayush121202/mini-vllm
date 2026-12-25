@@ -93,3 +93,36 @@ def test_shared_rope_tables_match_per_layer_lookup(deep_tiny_model, monkeypatch,
     runner.reset()
     old = run(runner, tokens, start=0)
     assert torch.equal(shared, old)
+
+
+def reference_rms_norm(x, weight, eps):
+    """The spelled-out HF formula the fused version replaced."""
+    input_dtype = x.dtype
+    x = x.to(torch.float32)
+    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+    return weight * x.to(input_dtype)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_fused_rms_norm_matches_the_spelled_out_formula(dtype):
+    torch.manual_seed(0)
+    norm = model_mod.RMSNorm(896, eps=1e-6).to(dtype)
+    norm.weight.data.uniform_(0.5, 1.5)
+    # A spread of magnitudes, as hidden states have, including rows near zero.
+    x = (torch.randn(64, 896) * torch.logspace(-3, 2, 64).unsqueeze(1)).to(dtype)
+    got = norm(x)
+    want = reference_rms_norm(x, norm.weight, norm.eps)
+    assert got.dtype == want.dtype == dtype
+    # Both normalise in fp32. Any difference is the fp32 reduction order, which can move
+    # a value across a rounding boundary when it is cast back: at most one ulp of dtype.
+    ulp = torch.finfo(dtype).eps * want.abs().clamp_min(torch.finfo(dtype).tiny)
+    assert ((got.float() - want.float()).abs() <= ulp.float() * 1.01).all()
+
+
+def test_rms_norm_upcasts_before_normalising():
+    """In fp16, squaring a hidden state of 300 overflows; the fp32 upcast must survive."""
+    norm = model_mod.RMSNorm(8).to(torch.float16)
+    x = torch.full((1, 8), 300.0, dtype=torch.float16)
+    out = norm(x)
+    assert torch.isfinite(out).all()
+    assert torch.allclose(out.float(), torch.ones(1, 8), atol=1e-3)

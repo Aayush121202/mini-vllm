@@ -26,10 +26,13 @@ SUPPORTED_ARCHITECTURES = ("Qwen2ForCausalLM",)
 
 
 class RMSNorm(nn.Module):
-    """Matches HF exactly, including the fp32 upcast.
+    """Matches HF, including the fp32 upcast.
 
     The upcast is not cosmetic: computing the mean-square in fp16 loses parity against
-    the reference and drifts over 24 layers.
+    the reference and drifts over 24 layers. So the input is upcast explicitly, the
+    normalisation runs in fp32, and only then is the result cast back and scaled by the
+    weight, in HF's order. ``F.rms_norm`` does the normalisation in one fused kernel on
+    CUDA where the spelled-out version took five, and this runs 49 times a step.
     """
 
     def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
@@ -39,10 +42,8 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         input_dtype = x.dtype
-        x = x.to(torch.float32)
-        variance = x.pow(2).mean(-1, keepdim=True)
-        x = x * torch.rsqrt(variance + self.eps)
-        return self.weight * x.to(input_dtype)
+        normed = F.rms_norm(x.to(torch.float32), (x.shape[-1],), eps=self.eps)
+        return self.weight * normed.to(input_dtype)
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
