@@ -55,8 +55,9 @@ EXTRA = {
     "model": "the model's own forward around the decoder stack and lm_head",
     "decoder stack": "the loop over layers",
     "layer": "a decoder layer outside its attention, MLP and norms: the residual adds",
-    "attention": "an attention block outside the labelled pieces: reshapes, RoPE "
-                 "application, transposes",
+    "attention": "an attention block outside the labelled pieces: reshapes, transposes",
+    "graph run": "with --cuda-graphs: packing the step's inputs, one copy to the GPU, "
+                 "the replay call, and cloning the logits",
     WAIT: "sampled.tolist(): the host blocked until the GPU finishes the step",
 }
 
@@ -116,6 +117,8 @@ def _structure(engine):
     for layer in model.model.layers:
         out.append((layer, "forward", "layer"))
         out.append((layer.self_attn, "forward", "attention"))
+    if engine.runner.graphs is not None:
+        out.append((engine.runner.graphs, "run", "graph run"))
     return out
 
 
@@ -255,9 +258,13 @@ def profile_config(args, batch: int, context: int, trace_dir: Path | None) -> di
         "context": context,
         "context_range": [prompt_len, prompt_len + steps],
         "device": describe(engine),
+        "cuda_graphs": engine.runner.graphs is not None,
         "plain_step_us": statistics.median(plain),
         "plain_step_us_range": [min(plain), max(plain)],
         "timed_step_us": statistics.median(timed),
+        # Per step, paired: each step's parts summed, and that step's wall time.
+        "timed_steps_us": timed,
+        "timer_sums_us": [sum(step.values()) / 1000 for step in per_step_self],
         "timer_self_us": timer_us,
         "timer_calls_per_step": calls,
         "profiler": split,
@@ -273,8 +280,9 @@ def profile_config(args, batch: int, context: int, trace_dir: Path | None) -> di
 
 def report(results: list[dict], cpu_name: str) -> str:
     heads = [f"b{r['batch']} l{r['context']}" for r in results]
+    mode = "CUDA-graph decode" if results[0].get("cuda_graphs") else "eager decode"
     lines = [
-        f"{results[0]['device']}; host CPU: {cpu_name}",
+        f"{results[0]['device']}, {mode}; host CPU: {cpu_name}",
         "",
         "Host-side self time per decode step, from wall-clock timers (median over steps).",
         "'wait for GPU' is the host blocked in .tolist(); everything else is CPU work.",
@@ -286,8 +294,8 @@ def report(results: list[dict], cpu_name: str) -> str:
             f"{r['plain_step_us_range'][1] / 1000:.2f})" for r in results) + " |",
         "| with timers | " + " | ".join(
             f"{r['timed_step_us'] / 1000:.2f}" for r in results) + " |",
-        "| sum of timed parts | " + " | ".join(
-            f"{sum(r['timer_self_us'].values()) / 1000:.2f}" for r in results) + " |",
+        "| sum of timed parts (median over steps) | " + " | ".join(
+            f"{statistics.median(r['timer_sums_us']) / 1000:.2f}" for r in results) + " |",
         "",
         "| part | calls/step | " + " | ".join(heads) + " |",
         "|---|---:|" + "---:|" * len(results),
@@ -378,6 +386,7 @@ def main() -> None:
     parser.add_argument("--profile-steps", type=int, default=5)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None, help="directory for results.json and traces")
+    parser.add_argument("--cuda-graphs", action="store_true", help="replay decodes as graphs")
     args = parser.parse_args()
 
     out = Path(args.out) if args.out else None

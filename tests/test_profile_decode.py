@@ -48,12 +48,14 @@ def test_profile_attributes_every_part_and_adds_up(prof, tiny_model):  # noqa: F
 def test_instrumentation_is_undone(prof, tiny_model):  # noqa: F811
     engine = LLMEngine(tiny_model, device="cpu", dtype="float32", num_blocks=16, block_size=4)
     model = engine.runner.model
-    before = (model_mod.F, model_mod.repeat_kv, engine_mod.build_attn_metadata)
+    before = (model_mod.F, model_mod.repeat_kv, model_mod.apply_rotary,
+              engine_mod.build_attn_metadata)
 
     with prof.instrumented(engine):
         assert model_mod.repeat_kv is not before[1]
 
-    assert (model_mod.F, model_mod.repeat_kv, engine_mod.build_attn_metadata) == before
+    assert (model_mod.F, model_mod.repeat_kv, model_mod.apply_rotary,
+            engine_mod.build_attn_metadata) == before
     modules = [engine.sampler, model.lm_head, *model.modules()]
     assert not any("forward" in vars(m) for m in modules), "a wrapper was left behind"
     assert "gather" not in vars(engine.runner.cache)

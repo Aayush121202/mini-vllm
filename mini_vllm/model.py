@@ -26,10 +26,13 @@ SUPPORTED_ARCHITECTURES = ("Qwen2ForCausalLM",)
 
 
 class RMSNorm(nn.Module):
-    """Matches HF exactly, including the fp32 upcast.
+    """Matches HF, including the fp32 upcast.
 
     The upcast is not cosmetic: computing the mean-square in fp16 loses parity against
-    the reference and drifts over 24 layers.
+    the reference and drifts over 24 layers. So the input is upcast explicitly, the
+    normalisation runs in fp32, and only then is the result cast back and scaled by the
+    weight, in HF's order. ``F.rms_norm`` does the normalisation in one fused kernel on
+    CUDA where the spelled-out version took five, and this runs 49 times a step.
     """
 
     def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
@@ -39,10 +42,8 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         input_dtype = x.dtype
-        x = x.to(torch.float32)
-        variance = x.pow(2).mean(-1, keepdim=True)
-        x = x * torch.rsqrt(variance + self.eps)
-        return self.weight * x.to(input_dtype)
+        normed = F.rms_norm(x.to(torch.float32), (x.shape[-1],), eps=self.eps)
+        return self.weight * normed.to(input_dtype)
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -75,16 +76,24 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("sin_cached", emb.sin(), persistent=False)
 
     def forward(
-        self, q: torch.Tensor, k: torch.Tensor, positions: torch.Tensor
+        self, positions: torch.Tensor, dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """q, k: (N, seq, num_heads, head_dim); positions: (N, seq).
+        """positions: (N, seq) -> cos, sin: (N, seq, 1, head_dim), in ``dtype``.
 
         Positions are per row, not shared: in a decode step every sequence in the batch
-        sits at a different absolute position.
+        sits at a different absolute position. Every layer sees the same positions, so
+        the model looks the tables up once per forward and hands them to each layer.
         """
-        cos = self.cos_cached[positions].to(q.dtype).unsqueeze(2)
-        sin = self.sin_cached[positions].to(q.dtype).unsqueeze(2)
-        return (q * cos) + (rotate_half(q) * sin), (k * cos) + (rotate_half(k) * sin)
+        cos = self.cos_cached[positions].to(dtype).unsqueeze(2)
+        sin = self.sin_cached[positions].to(dtype).unsqueeze(2)
+        return cos, sin
+
+
+def apply_rotary(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """q, k: (N, seq, heads, head_dim); cos, sin from ``RotaryEmbedding``."""
+    return (q * cos) + (rotate_half(q) * sin), (k * cos) + (rotate_half(k) * sin)
 
 
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -103,7 +112,7 @@ class Attention(nn.Module):
     without touching the model definition.
     """
 
-    def __init__(self, config: ModelConfig, layer_idx: int, rotary: RotaryEmbedding) -> None:
+    def __init__(self, config: ModelConfig, layer_idx: int) -> None:
         super().__init__()
         self.layer_idx = layer_idx
         self.num_heads = config.num_attention_heads
@@ -111,7 +120,6 @@ class Attention(nn.Module):
         self.head_dim = config.head_dim
         self.num_queries_per_kv = config.num_queries_per_kv
         self.scaling = self.head_dim**-0.5
-        self.rotary = rotary
 
         self.q_proj = nn.Linear(
             config.hidden_size, self.num_heads * self.head_dim, bias=config.attention_bias
@@ -124,14 +132,16 @@ class Attention(nn.Module):
         )
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=False)
 
-    def forward(self, hidden: torch.Tensor, kv_cache, md: AttnMetadata) -> torch.Tensor:
+    def forward(
+        self, hidden: torch.Tensor, kv_cache, md: AttnMetadata, rope: tuple[torch.Tensor, ...]
+    ) -> torch.Tensor:
         n, seq, _ = hidden.shape
 
         q = self.q_proj(hidden).view(n, seq, self.num_heads, self.head_dim)
         k = self.k_proj(hidden).view(n, seq, self.num_kv_heads, self.head_dim)
         v = self.v_proj(hidden).view(n, seq, self.num_kv_heads, self.head_dim)
 
-        q, k = self.rotary(q, k, md.positions)
+        q, k = apply_rotary(q, k, *rope)
 
         # Write first, then read the whole context back. Doing it in that order means
         # prefill and decode are the same code path: a prefill whose prefix is already
@@ -167,15 +177,17 @@ class Qwen2MLP(nn.Module):
 
 
 class Qwen2DecoderLayer(nn.Module):
-    def __init__(self, config: ModelConfig, layer_idx: int, rotary: RotaryEmbedding) -> None:
+    def __init__(self, config: ModelConfig, layer_idx: int) -> None:
         super().__init__()
-        self.self_attn = Attention(config, layer_idx, rotary)
+        self.self_attn = Attention(config, layer_idx)
         self.mlp = Qwen2MLP(config)
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
-    def forward(self, hidden: torch.Tensor, kv_cache, md: AttnMetadata) -> torch.Tensor:
-        hidden = hidden + self.self_attn(self.input_layernorm(hidden), kv_cache, md)
+    def forward(
+        self, hidden: torch.Tensor, kv_cache, md: AttnMetadata, rope: tuple[torch.Tensor, ...]
+    ) -> torch.Tensor:
+        hidden = hidden + self.self_attn(self.input_layernorm(hidden), kv_cache, md, rope)
         return hidden + self.mlp(self.post_attention_layernorm(hidden))
 
 
@@ -189,14 +201,15 @@ class Qwen2Model(nn.Module):
             base=config.rope_theta,
         )
         self.layers = nn.ModuleList(
-            [Qwen2DecoderLayer(config, i, self.rotary) for i in range(config.num_hidden_layers)]
+            [Qwen2DecoderLayer(config, i) for i in range(config.num_hidden_layers)]
         )
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
     def forward(self, input_ids: torch.Tensor, kv_cache, md: AttnMetadata) -> torch.Tensor:
         hidden = self.embed_tokens(input_ids)
+        rope = self.rotary(md.positions, hidden.dtype)
         for layer in self.layers:
-            hidden = layer(hidden, kv_cache, md)
+            hidden = layer(hidden, kv_cache, md, rope)
         return self.norm(hidden)
 
 

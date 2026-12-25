@@ -98,7 +98,10 @@ class PagedKVCache:
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
         self.device = device
-        shape = (num_layers, num_blocks, block_size, num_kv_heads, head_dim)
+        # One block beyond what the allocator hands out: padded rows of a CUDA-graph
+        # decode write their throwaway K/V there, so no real sequence's cache is touched.
+        self.pad_block = num_blocks
+        shape = (num_layers, num_blocks + 1, block_size, num_kv_heads, head_dim)
         self.k_cache = torch.zeros(shape, dtype=dtype, device=device)
         self.v_cache = torch.zeros(shape, dtype=dtype, device=device)
         self.allocator = BlockAllocator(num_blocks)
@@ -158,12 +161,25 @@ def build_attn_metadata(
     sequence's context length, and the padding in short block tables all fall out of
     that one comparison -- there is no separate padding mask.
     """
-    n = len(block_tables)
     max_blocks = max(len(t) for t in block_tables)
     padded = [t + [0] * (max_blocks - len(t)) for t in block_tables]
     block_tables_t = torch.tensor(padded, dtype=torch.long, device=device)
-
     start = torch.tensor(start_positions, dtype=torch.long, device=device).unsqueeze(1)
+    return attn_metadata_from_tensors(block_tables_t, start, num_new_tokens, block_size)
+
+
+def attn_metadata_from_tensors(
+    block_tables_t: torch.Tensor,
+    start: torch.Tensor,
+    num_new_tokens: int,
+    block_size: int,
+) -> AttnMetadata:
+    """The device half of ``build_attn_metadata``: no host data, so it can be captured.
+
+    block_tables_t: (N, max_blocks) int64; start: (N, 1) int64.
+    """
+    n, max_blocks = block_tables_t.shape
+    device = block_tables_t.device
     offsets = torch.arange(num_new_tokens, dtype=torch.long, device=device).unsqueeze(0)
     positions = start + offsets  # (N, num_new_tokens)
 

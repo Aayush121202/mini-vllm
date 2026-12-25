@@ -293,6 +293,10 @@ def main() -> None:
         "--prefill-chunk-tokens", type=int, default=512,
         help="prompt tokens to prefill between decode steps (0 disables chunking)",
     )
+    parser.add_argument(
+        "--cuda-graphs", action="store_true",
+        help="replay decode steps as CUDA graphs (CUDA only; see docs/cuda-graphs.md)",
+    )
     args = parser.parse_args()
 
     import uvicorn
@@ -306,6 +310,7 @@ def main() -> None:
         max_num_seqs=args.max_num_seqs,
         enable_prefix_cache=not args.no_prefix_cache,
         prefill_chunk_tokens=args.prefill_chunk_tokens or None,
+        cuda_graphs=args.cuda_graphs,
     )
     engine.get_tokenizer()  # load before serving so the first request is not slow
     print(repr(engine.runner))
