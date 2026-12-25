@@ -57,6 +57,8 @@ class Request:
     # Number of tokens whose KV is already in the cache. Prefix cache hits advance this
     # before any forward pass runs.
     num_computed_tokens: int = 0
+    # Set by the scheduler: the most this request can generate and still fit in the pool.
+    max_output_tokens: int | None = None
 
     @property
     def num_prompt_tokens(self) -> int:
@@ -93,7 +95,10 @@ class Request:
         """Token-level stop conditions. String-level stops live in the detokenizer."""
         if self.output_token_ids and self.last_token_id in self.sampling_params.stop_token_ids:
             self.status = RequestStatus.FINISHED_STOPPED
-        elif len(self.output_token_ids) >= self.sampling_params.max_tokens:
+        elif len(self.output_token_ids) >= min(
+            self.sampling_params.max_tokens,
+            self.max_output_tokens or self.sampling_params.max_tokens,
+        ):
             self.status = RequestStatus.FINISHED_LENGTH
 
 

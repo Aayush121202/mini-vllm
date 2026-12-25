@@ -139,11 +139,11 @@ while engine.has_unfinished_requests():
 ## Tests
 
 ```bash
-pytest            # 53 fast tests: allocator, scheduler, sampler, detokenizer, dtype policy
+pytest -m 'not slow'  # 62 fast tests: allocator, scheduler, sampler, detokenizer, server errors
 pytest -m slow    # 28 more against real weights (~1GB download on first run)
 ```
 
-All 81 pass on the T4. The most important ones:
+The T4 results in this README predate the latest scheduler changes. The most important ones:
 
 | Test | Protects |
 |---|---|

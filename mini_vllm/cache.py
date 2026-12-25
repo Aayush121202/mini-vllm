@@ -213,37 +213,49 @@ class PrefixCache:
             hashes.append(parent)
         return hashes
 
-    def match(self, token_ids: list[int]) -> list[int]:
+    def match(self, token_ids: list[int], *, record: bool = True) -> list[int]:
         """Longest cached prefix, as block ids with a reference taken on each.
 
         The caller owns those references and must free them if it then fails to allocate
         the rest of the sequence.
         """
-        matched = []
+        matched, used = [], []
         for h in self.block_hashes(token_ids):
             block_id = self.blocks.get(h)
             if block_id is None:
                 break
             self.allocator.incref(block_id)
-            self.order.move_to_end(h)
             matched.append(block_id)
-        if matched:
+            used.append(h)
+        self._touch(used)
+        if record:
+            self.record(bool(matched))
+        return matched
+
+    def record(self, hit: bool) -> None:
+        if hit:
             self.num_hits += 1
         else:
             self.num_misses += 1
-        return matched
+
+    def _touch(self, hashes: list[int]) -> None:
+        """Mark a chain as used, last block first, so eviction takes the tail first.
+
+        A block is only reachable through the blocks before it; evicting the head first
+        would strand the rest.
+        """
+        for h in reversed(hashes):
+            self.order.move_to_end(h)
 
     def register(self, token_ids: list[int], block_table: list[int]) -> None:
         """Publish the full blocks of a freshly computed prefix."""
-        for i, h in enumerate(self.block_hashes(token_ids)):
-            if i >= len(block_table):
-                break
-            if h in self.blocks:
-                self.order.move_to_end(h)
-                continue
-            self.blocks[h] = block_table[i]
-            self.allocator.incref(block_table[i])  # the cache itself holds a reference
-            self.order[h] = None
+        hashes = self.block_hashes(token_ids)[: len(block_table)]
+        for h, block_id in zip(hashes, block_table):
+            if h not in self.blocks:
+                self.blocks[h] = block_id
+                self.allocator.incref(block_id)  # the cache itself holds a reference
+                self.order[h] = None
+        self._touch(hashes)
 
     def evict(self, num_blocks: int) -> int:
         """Release up to ``num_blocks`` cached blocks, least recently used first.

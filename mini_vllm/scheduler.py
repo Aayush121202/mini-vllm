@@ -35,10 +35,19 @@ class Scheduler:
         max_num_seqs: int = 32,
         static_batching: bool = False,
         enable_prefix_cache: bool = True,
+        max_consecutive_prefills: int = 4,
+        max_seq_len: int | None = None,
     ) -> None:
         self.cache = cache
         self.block_size = cache.block_size
         self.max_num_seqs = max_num_seqs
+        if max_consecutive_prefills < 1:
+            raise ValueError("max_consecutive_prefills must be >= 1")
+        # Bounds how long a burst of arrivals can hold up the running requests.
+        self.max_consecutive_prefills = max_consecutive_prefills
+        self._consecutive_prefills = 0
+        # Longest KV sequence one request can ever hold, even with the pool to itself.
+        self.max_seq_len = min(cache.capacity_tokens, max_seq_len or cache.capacity_tokens)
         self.prefix_cache = (
             PrefixCache(cache.allocator, cache.block_size) if enable_prefix_cache else None
         )
@@ -58,7 +67,19 @@ class Scheduler:
         self.block_tables: dict[str, list[int]] = {}
         self.num_preemptions = 0
 
+    def validate_prompt(self, num_prompt_tokens: int) -> None:
+        """Reject a prompt that could never be admitted and would block the queue."""
+        if num_prompt_tokens > self.max_seq_len:
+            raise ValueError(
+                f"prompt has {num_prompt_tokens} tokens, "
+                f"but this server can hold at most {self.max_seq_len}"
+            )
+
     def add(self, request: Request) -> None:
+        self.validate_prompt(request.num_prompt_tokens)
+        # The last sampled token is never written to the cache, hence the +1. Capped on
+        # the request, not on SamplingParams, which callers may share between requests.
+        request.max_output_tokens = self.max_seq_len - request.num_prompt_tokens + 1
         self.waiting.append(request)
 
     def has_unfinished(self) -> bool:
@@ -91,10 +112,18 @@ class Scheduler:
         if self.static_batching and not self.running:
             self._wave_open = True  # previous wave drained; a new one may form
 
-        admitted = self._try_admit()
+        # Static batching is exempt: it has to fill its wave before the first decode.
+        owes_decode = (
+            not self.static_batching
+            and bool(self.running)
+            and self._consecutive_prefills >= self.max_consecutive_prefills
+        )
+        admitted = None if owes_decode else self._try_admit()
         if admitted is not None:
+            self._consecutive_prefills += 1
             return SchedulerOutput([admitted], is_prefill=True)
 
+        self._consecutive_prefills = 0
         preempted = self._make_room()
         if not self.running:
             return SchedulerOutput([], is_prefill=False, preempted=preempted)
@@ -121,6 +150,9 @@ class Scheduler:
             return None
 
         self.waiting.popleft()
+        # Counted on admission only, so a blocked request is not recounted every step.
+        if self.prefix_cache is not None:
+            self.prefix_cache.record(bool(matched))
         self.block_tables[req.request_id] = matched + self.cache.allocator.allocate(needed)
         req.num_computed_tokens = len(matched) * self.block_size
         self.num_cached_tokens += req.num_computed_tokens
@@ -131,7 +163,7 @@ class Scheduler:
     def _match_prefix(self, request: Request) -> list[int]:
         if self.prefix_cache is None:
             return []
-        matched = self.prefix_cache.match(request.token_ids)
+        matched = self.prefix_cache.match(request.token_ids, record=False)
         # Always leave at least one token to recompute: a forward pass over zero tokens
         # produces no logits, so there would be nothing to sample from.
         limit = (request.num_tokens - 1) // self.block_size

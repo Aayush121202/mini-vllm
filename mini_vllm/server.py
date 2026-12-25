@@ -12,10 +12,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -31,6 +33,12 @@ STATIC_DIR = Path(__file__).parent / "static"
 # How long the engine loop sleeps when there is nothing to do. Short enough that a new
 # request is picked up promptly, long enough not to spin a core.
 IDLE_POLL_SECONDS = 0.005
+
+logger = logging.getLogger(__name__)
+
+
+class EngineError(RuntimeError):
+    """A forward pass failed; every request that was in flight is lost."""
 
 
 class ChatMessage(BaseModel):
@@ -67,12 +75,19 @@ class ChatCompletionRequest(BaseModel):
 
 
 class AsyncEngine:
-    """Async shell around the synchronous engine."""
+    """Async shell around the synchronous engine.
+
+    Forward passes run on one worker thread so the event loop stays free. The engine is
+    not thread-safe, so handlers never mutate it: they queue adds and aborts, and the
+    loop applies them between steps.
+    """
 
     def __init__(self, engine: LLMEngine) -> None:
         self.engine = engine
         self.queues: dict[str, asyncio.Queue] = {}
+        self._commands: list[tuple] = []
         self._task: asyncio.Task | None = None
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="engine")
 
     def start(self) -> None:
         self._task = asyncio.get_running_loop().create_task(self._run())
@@ -80,37 +95,60 @@ class AsyncEngine:
     async def stop(self) -> None:
         if self._task:
             self._task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._task
+        self._executor.shutdown(wait=True)
+
+    def _apply_commands(self) -> None:
+        commands, self._commands = self._commands, []
+        for method, *args in commands:
+            try:
+                method(*args)
+            except Exception as exc:
+                logger.exception("engine command failed")
+                queue = self.queues.get(args[0])
+                if queue is not None:
+                    queue.put_nowait(EngineError(str(exc)))
 
     async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
         while True:
+            self._apply_commands()
             if not self.engine.has_unfinished_requests():
                 await asyncio.sleep(IDLE_POLL_SECONDS)
                 continue
-            for output in self.engine.step():
+            try:
+                outputs = await loop.run_in_executor(self._executor, self.engine.step)
+            except Exception:
+                # Fail what was in flight and keep serving, rather than letting this
+                # task die and leave every client waiting forever.
+                logger.exception("engine step failed; aborting in-flight requests")
+                self.engine.abort_all()
+                for queue in self.queues.values():
+                    queue.put_nowait(EngineError("generation failed"))
+                continue
+            for output in outputs:
                 queue = self.queues.get(output.request_id)
                 if queue is not None:
                     queue.put_nowait(output)
-            # Yield between steps so handlers can enqueue new work. The step itself is
-            # blocking; this is the seam where a production server would move the
-            # forward pass onto its own thread.
-            await asyncio.sleep(0)
 
     async def generate(self, prompt_token_ids, params, stop_strings) -> AsyncIterator:
         request_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         queue: asyncio.Queue = asyncio.Queue()
         self.queues[request_id] = queue
         detok = IncrementalDetokenizer(self.engine.get_tokenizer(), stop_strings=stop_strings)
-        self.engine.add_request(request_id, prompt_token_ids, params)
+        self._commands.append((self.engine.add_request, request_id, prompt_token_ids, params))
 
         try:
             while True:
                 output = await queue.get()
+                if isinstance(output, EngineError):
+                    raise output
                 for token_id in output.new_token_ids:
                     text = detok.add_token(token_id)
                     if text:
                         yield text, None
                 if detok.stopped:
-                    self.engine.abort(request_id)
                     yield "", "stop"
                     return
                 if output.finished:
@@ -124,7 +162,7 @@ class AsyncEngine:
             # the connection drops, and without the abort the request would keep
             # occupying a batch slot and burning compute until it hit max_tokens.
             self.queues.pop(request_id, None)
-            self.engine.abort(request_id)
+            self._commands.append((self.engine.abort, request_id))
 
 
 def build_app(engine: LLMEngine, served_model_name: str) -> FastAPI:
@@ -170,6 +208,10 @@ def build_app(engine: LLMEngine, served_model_name: str) -> FastAPI:
             tokenize=False,
         )
         prompt_token_ids = tokenizer(text, add_special_tokens=False).input_ids
+        try:
+            engine.scheduler.validate_prompt(len(prompt_token_ids))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         params = request.to_sampling_params(tokenizer.eos_token_id)
         stream = async_engine.generate(prompt_token_ids, params, request.stop_strings)
         created = int(time.time())
@@ -182,10 +224,13 @@ def build_app(engine: LLMEngine, served_model_name: str) -> FastAPI:
             )
 
         content, finish_reason = "", "stop"
-        async for delta, reason in stream:
-            content += delta
-            if reason is not None:
-                finish_reason = reason
+        try:
+            async for delta, reason in stream:
+                content += delta
+                if reason is not None:
+                    finish_reason = reason
+        except EngineError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         return JSONResponse(
             {
                 "id": request_id,
@@ -222,11 +267,14 @@ async def _stream_chunks(stream, request_id: str, created: int, model: str) -> A
         return f"data: {json.dumps(payload)}\n\n"
 
     yield chunk({"role": "assistant", "content": ""}, None)
-    async for text, finish_reason in stream:
-        if text:
-            yield chunk({"content": text}, None)
-        if finish_reason is not None:
-            yield chunk({}, finish_reason)
+    try:
+        async for text, finish_reason in stream:
+            if text:
+                yield chunk({"content": text}, None)
+            if finish_reason is not None:
+                yield chunk({}, finish_reason)
+    except EngineError as exc:
+        yield f"data: {json.dumps({'error': {'message': str(exc)}})}\n\n"
     yield "data: [DONE]\n\n"
 
 
