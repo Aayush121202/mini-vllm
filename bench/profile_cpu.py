@@ -262,6 +262,9 @@ def profile_config(args, batch: int, context: int, trace_dir: Path | None) -> di
         "plain_step_us": statistics.median(plain),
         "plain_step_us_range": [min(plain), max(plain)],
         "timed_step_us": statistics.median(timed),
+        # Per step, paired: each step's parts summed, and that step's wall time.
+        "timed_steps_us": timed,
+        "timer_sums_us": [sum(step.values()) / 1000 for step in per_step_self],
         "timer_self_us": timer_us,
         "timer_calls_per_step": calls,
         "profiler": split,
@@ -291,8 +294,8 @@ def report(results: list[dict], cpu_name: str) -> str:
             f"{r['plain_step_us_range'][1] / 1000:.2f})" for r in results) + " |",
         "| with timers | " + " | ".join(
             f"{r['timed_step_us'] / 1000:.2f}" for r in results) + " |",
-        "| sum of timed parts | " + " | ".join(
-            f"{sum(r['timer_self_us'].values()) / 1000:.2f}" for r in results) + " |",
+        "| sum of timed parts (median over steps) | " + " | ".join(
+            f"{statistics.median(r['timer_sums_us']) / 1000:.2f}" for r in results) + " |",
         "",
         "| part | calls/step | " + " | ".join(heads) + " |",
         "|---|---:|" + "---:|" * len(results),

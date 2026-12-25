@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
-import time
 from pathlib import Path
 
 import pytest
@@ -25,21 +24,23 @@ def prof():
     return module
 
 
-def test_timers_charge_self_time(prof):
+def test_timers_charge_self_time(prof, monkeypatch):
+    clock = [0]
+    monkeypatch.setattr(prof.time, "perf_counter_ns", lambda: clock[0])
     timers = prof.Timers()
 
     def inner():
-        time.sleep(0.02)
+        clock[0] += 20
 
     def outer():
-        time.sleep(0.01)
+        clock[0] += 10
         timed_inner()
+        clock[0] += 5
 
     timed_inner = timers.wrap("inner", inner)
     timers.wrap("outer", outer)()
-    assert timers.self_ns["inner"] == pytest.approx(20e6, rel=0.5)
-    assert timers.self_ns["outer"] == pytest.approx(10e6, rel=0.5)  # inner not counted twice
-    assert timers.calls == {"inner": 1, "outer": 1}
+    assert dict(timers.self_ns) == {"inner": 20, "outer": 15}  # inner not counted twice
+    assert dict(timers.calls) == {"inner": 1, "outer": 1}
 
 
 def test_parts_add_up_and_nothing_stays_wrapped(prof, tiny_model):  # noqa: F811
@@ -61,9 +62,10 @@ def test_parts_add_up_and_nothing_stays_wrapped(prof, tiny_model):  # noqa: F811
     assert calls["layer"] == calls["attention"] == calls["mlp"] == layers
     assert calls["qkv_proj"] == 3 * layers and calls["norm"] == 2 * layers + 1
     assert calls["engine step"] == calls[prof.WAIT] == 1
-    # The self times are the timed step, less the bit of decode_step around engine.step.
-    assert sum(parts.values()) <= r["timed_step_us"]
-    assert sum(parts.values()) >= 0.5 * r["timed_step_us"]
+    # In every step, the parts' self times are that step's wall time, less the bit of
+    # decode_step around engine.step. (Per step: medians of the parts do not add up.)
+    for parts_us, wall_us in zip(r["timer_sums_us"], r["timed_steps_us"], strict=True):
+        assert 0.5 * wall_us <= parts_us <= wall_us
 
     p = r["profiler"]
     assert p["step_us"] > 0
