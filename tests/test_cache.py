@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from mini_vllm.cache import BlockAllocator, PagedKVCache, build_attn_metadata
+from mini_vllm.cache import BlockAllocator, PagedKVCache, PrefixCache, build_attn_metadata
 
 
 def make_cache(num_blocks: int = 8, block_size: int = 4) -> PagedKVCache:
@@ -232,3 +232,16 @@ def test_eviction_is_least_recently_used():
     cache.evict(1)
     assert cache.match([4, 5, 6, 7]) == []  # 'b' went
     assert cache.match([0, 1, 2, 3]) == a  # 'a' survived
+
+
+def test_eviction_takes_the_tail_of_a_prefix_first():
+    """Evicting the head would strand every block chained behind it."""
+    allocator = BlockAllocator(8)
+    cache = PrefixCache(allocator, block_size=4)
+    table = allocator.allocate(3)
+    tokens = list(range(12))
+    cache.register(tokens, table)
+    allocator.free(table)
+
+    assert cache.evict(1) == 1
+    assert cache.match(tokens) == table[:2]

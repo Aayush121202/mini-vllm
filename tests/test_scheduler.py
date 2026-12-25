@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from mini_vllm.cache import PagedKVCache
@@ -182,3 +183,58 @@ def test_prefix_cache_can_be_disabled():
     sched.add(second)
     sched.schedule()
     assert second.num_computed_tokens == 0
+
+
+def test_prompt_larger_than_the_pool_is_rejected_not_queued():
+    sched = make_scheduler(num_blocks=8, block_size=4)
+    with pytest.raises(ValueError):
+        sched.add(make_request("big", num_prompt_tokens=33))
+    assert not sched.has_unfinished()
+
+
+def test_request_that_would_outgrow_the_pool_finishes_on_length():
+    sched = make_scheduler(num_blocks=8, block_size=4)
+    big = make_request("a", num_prompt_tokens=8, max_tokens=100)
+    other = make_request("b", max_tokens=100)
+    sched.add(big)
+    sched.add(other)
+    for _ in range(200):
+        out = sched.schedule()
+        if not out:
+            break
+        complete_step(out)
+        for req in out.requests:
+            if req.status.is_finished:
+                sched.finish(req)
+    assert not sched.has_unfinished()
+    assert big.status is RequestStatus.FINISHED_LENGTH
+    assert len(big.output_token_ids) == 25  # 32 slots - 8 prompt + the uncached last token
+    assert other.status.is_finished
+
+
+def test_burst_of_arrivals_does_not_starve_decoding():
+    sched = make_scheduler(num_blocks=200, max_consecutive_prefills=4)
+    sched.add(make_request("a", max_tokens=99))
+    complete_step(sched.schedule())
+    for i in range(20):
+        sched.add(make_request(f"n{i}"))
+    kinds = []
+    for _ in range(10):
+        out = sched.schedule()
+        kinds.append(out.is_prefill)
+        complete_step(out)
+    assert kinds == [True, True, True, False, True, True, True, True, False, True]
+
+
+def test_blocked_request_does_not_inflate_prefix_hits():
+    sched = make_scheduler(num_blocks=7, block_size=4)
+    first = make_request("a", num_prompt_tokens=12, max_tokens=50)
+    sched.add(first)
+    complete_step(sched.schedule())
+    sched.register_prefix(first)
+    complete_step(sched.schedule())  # 'a' grows into a fourth block
+    sched.add(make_request("b", num_prompt_tokens=28))  # shares 12 tokens, cannot fit yet
+    for _ in range(5):
+        complete_step(sched.schedule())
+    assert [r.request_id for r in sched.waiting] == ["b"]
+    assert sched.prefix_cache.num_hits == 0

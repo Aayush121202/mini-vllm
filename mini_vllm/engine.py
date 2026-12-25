@@ -131,6 +131,7 @@ class LLMEngine:
             max_num_seqs=max_num_seqs,
             static_batching=static_batching,
             enable_prefix_cache=enable_prefix_cache,
+            max_seq_len=self.config.max_position_embeddings,
         )
         self.sampler = Sampler()
         self._generators: dict[str, torch.Generator] = {}
@@ -152,11 +153,11 @@ class LLMEngine:
             raise ValueError("prompt_token_ids must be non-empty")
         request_id = request_id or f"req-{next(self._counter)}"
         params = sampling_params or SamplingParams()
+        self.scheduler.add(Request(request_id, list(prompt_token_ids), params))
         if params.seed is not None:
             gen = torch.Generator(device=self.runner.device)
             gen.manual_seed(params.seed)
             self._generators[request_id] = gen
-        self.scheduler.add(Request(request_id, list(prompt_token_ids), params))
         return request_id
 
     def step(self) -> list[RequestOutput]:
@@ -203,6 +204,10 @@ class LLMEngine:
     def abort(self, request_id: str) -> None:
         self.scheduler.abort(request_id)
         self._generators.pop(request_id, None)
+
+    def abort_all(self) -> None:
+        for request in [*self.scheduler.running, *self.scheduler.waiting]:
+            self.abort(request.request_id)
 
     def has_unfinished_requests(self) -> bool:
         return self.scheduler.has_unfinished()
