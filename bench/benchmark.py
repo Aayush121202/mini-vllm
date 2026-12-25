@@ -306,7 +306,8 @@ def serving(args) -> None:
     configs = (
         ("continuous", False, True),
         ("continuous, unchunked", False, False),
-        ("static", True, True),
+        # The baseline is a plain static batcher: whole prompts, no chunking.
+        ("static", True, False),
     )
     for label, static, chunked in configs:
         trials = [
@@ -336,8 +337,12 @@ def serving(args) -> None:
         f"-{max(percentile(t['ttft'], 50) for t in ts) * 1000:.0f} ms"
         for label, _, ts in rows
     ]
-    ratio = percentile(rows[-1][1]["ttft"], 50) / percentile(rows[0][1]["ttft"], 50)
-    print(f"\nmedian TTFT improvement = {ratio:.2f}x")
+    by_label = {label: r for label, r, _ in rows}
+    static_p50 = percentile(by_label["static"]["ttft"], 50)
+    print()
+    for label in ("continuous", "continuous, unchunked"):
+        ratio = static_p50 / percentile(by_label[label]["ttft"], 50)
+        print(f"median TTFT improvement, {label} vs static = {ratio:.2f}x")
     print("across trials: " + ", ".join(spread))
 
 
