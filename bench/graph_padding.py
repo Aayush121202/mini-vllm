@@ -146,6 +146,7 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=10, help="timed steps per mode")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None, help="file for the results as JSON")
+    parser.add_argument("--attention-backend", choices=["default", "cudnn"], default="default")
     args = parser.parse_args()
     args.graph = args.cuda_graphs = (
         torch.cuda.is_available() and args.device in ("auto", "cuda")

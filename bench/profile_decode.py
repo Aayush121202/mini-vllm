@@ -195,7 +195,9 @@ def sync(device: torch.device) -> None:
 def describe(engine: LLMEngine) -> str:
     """Device and dtype; not the KV pool, which is sized per config."""
     runner = engine.runner
-    return f"{engine_mod.describe_device(runner.device)}, {runner.dtype}"
+    backend = "" if runner.attention_backend == "default" else (
+        f", attention {runner.attention_backend}")
+    return f"{engine_mod.describe_device(runner.device)}, {runner.dtype}{backend}"
 
 
 def decode_step(engine: LLMEngine, batch: int) -> None:
@@ -234,6 +236,7 @@ def make_engine(args, batch: int, context: int, steps: int) -> tuple[LLMEngine, 
         num_blocks=batch * blocks_per_seq + 8, block_size=args.block_size,
         max_num_seqs=batch, enable_prefix_cache=False,
         cuda_graphs=getattr(args, "cuda_graphs", False),
+        attention_backend=getattr(args, "attention_backend", "default"),
     )
     rng = random.Random(args.seed)
     vocab = engine.config.vocab_size
@@ -450,6 +453,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None, help="directory for results.json and traces")
     parser.add_argument("--cuda-graphs", action="store_true", help="replay decodes as graphs")
+    parser.add_argument("--attention-backend", choices=["default", "cudnn"], default="default")
     args = parser.parse_args()
 
     out = Path(args.out) if args.out else None
