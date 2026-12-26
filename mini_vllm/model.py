@@ -97,7 +97,11 @@ def apply_rotary(
 
 
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """(b, s, n_kv, d) -> (b, s, n_kv * n_rep, d) for grouped-query attention."""
+    """(b, s, n_kv, d) -> (b, s, n_kv * n_rep, d) for grouped-query attention.
+
+    No longer on the model's path, which passes ``enable_gqa=True`` to SDPA instead. Kept
+    as the reference the GQA tests compare against.
+    """
     if n_rep == 1:
         return x
     b, s, n_kv, d = x.shape
@@ -150,13 +154,13 @@ class Attention(nn.Module):
         kv_cache.write(self.layer_idx, k.reshape(flat), v.reshape(flat), md.slot_mapping)
         k_all, v_all = kv_cache.gather(self.layer_idx, md.block_tables)
 
-        # sdpa wants (N, heads, seq, head_dim).
+        # sdpa wants (N, heads, seq, head_dim). enable_gqa lets it share each KV head
+        # across its group of query heads itself, so the gathered K/V is not expanded
+        # into a second copy 7x its size first (what repeat_kv did).
         q = q.transpose(1, 2)
-        k_all = repeat_kv(k_all, self.num_queries_per_kv).transpose(1, 2)
-        v_all = repeat_kv(v_all, self.num_queries_per_kv).transpose(1, 2)
-
         out = F.scaled_dot_product_attention(
-            q, k_all, v_all, attn_mask=md.attn_mask, scale=self.scaling
+            q, k_all.transpose(1, 2), v_all.transpose(1, 2),
+            attn_mask=md.attn_mask, scale=self.scaling, enable_gqa=True,
         )
         out = out.transpose(1, 2).reshape(n, seq, self.num_heads * self.head_dim)
         return self.o_proj(out)

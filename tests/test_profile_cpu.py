@@ -52,9 +52,11 @@ def test_parts_add_up_and_nothing_stays_wrapped(prof, tiny_model):  # noqa: F811
     r = prof.profile_config(args, batch=3, context=20, trace_dir=None)
 
     parts = r["timer_self_us"]
+    # SDPA groups the KV heads itself (enable_gqa), so repeat_kv no longer runs.
+    assert "gqa_expand" not in parts
     for label in ("engine step", "scheduler", "execute", "attn_metadata", "model",
                   "decoder stack", "layer", "attention", "qkv_proj", "kv_write", "kv_gather",
-                  "gqa_expand", "sdpa", "o_proj", "mlp", "norm", "rope", "embed", "lm_head",
+                  "sdpa", "o_proj", "mlp", "norm", "rope", "embed", "lm_head",
                   "sampling", prof.WAIT):
         assert parts.get(label, 0) > 0, label
     calls = r["timer_calls_per_step"]
