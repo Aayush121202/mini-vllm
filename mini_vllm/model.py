@@ -7,6 +7,7 @@ checkpoint exactly, so loading is an identity mapping plus tied-embedding handli
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file
 from torch import nn
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from mini_vllm.cache import AttnMetadata
 from mini_vllm.config import ModelConfig
@@ -124,6 +126,9 @@ class Attention(nn.Module):
         self.head_dim = config.head_dim
         self.num_queries_per_kv = config.num_queries_per_kv
         self.scaling = self.head_dim**-0.5
+        # None: let PyTorch pick the SDPA kernel. Otherwise only these may run; see
+        # set_attention_backend.
+        self.sdpa_backends: list[SDPBackend] | None = None
 
         self.q_proj = nn.Linear(
             config.hidden_size, self.num_heads * self.head_dim, bias=config.attention_bias
@@ -158,10 +163,12 @@ class Attention(nn.Module):
         # across its group of query heads itself, so the gathered K/V is not expanded
         # into a second copy 7x its size first (what repeat_kv did).
         q = q.transpose(1, 2)
-        out = F.scaled_dot_product_attention(
-            q, k_all.transpose(1, 2), v_all.transpose(1, 2),
-            attn_mask=md.attn_mask, scale=self.scaling, enable_gqa=True,
-        )
+        backends = self.sdpa_backends
+        with sdpa_kernel(backends) if backends else contextlib.nullcontext():
+            out = F.scaled_dot_product_attention(
+                q, k_all.transpose(1, 2), v_all.transpose(1, 2),
+                attn_mask=md.attn_mask, scale=self.scaling, enable_gqa=True,
+            )
         out = out.transpose(1, 2).reshape(n, seq, self.num_heads * self.head_dim)
         return self.o_proj(out)
 
@@ -244,6 +251,24 @@ class Qwen2ForCausalLM(nn.Module):
         if last_token_only:
             hidden = hidden[:, -1:, :]
         return self.lm_head(hidden)
+
+
+ATTENTION_BACKENDS = {"default": None, "cudnn": [SDPBackend.CUDNN_ATTENTION]}
+
+
+def set_attention_backend(model: nn.Module, name: str) -> None:
+    """Choose the SDPA kernel every attention layer uses.
+
+    "default" leaves the choice to PyTorch, which on CUDA with our boolean mask picks the
+    memory-efficient kernel. "cudnn" allows only cuDNN's: an experiment, off by default,
+    and strict, so a shape cuDNN refuses raises instead of quietly running another
+    kernel. CUDA only.
+    """
+    if name not in ATTENTION_BACKENDS:
+        raise ValueError(f"attention backend must be one of {list(ATTENTION_BACKENDS)}")
+    for module in model.modules():
+        if isinstance(module, Attention):
+            module.sdpa_backends = ATTENTION_BACKENDS[name]
 
 
 # --------------------------------------------------------------------------- loading

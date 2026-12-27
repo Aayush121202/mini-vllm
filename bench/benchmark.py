@@ -38,6 +38,7 @@ def build_engine(args, **overrides) -> LLMEngine:
         "max_num_seqs": args.max_num_seqs,
         "prefill_chunk_tokens": args.prefill_chunk_tokens or None,
         "cuda_graphs": args.cuda_graphs,
+        "attention_backend": args.attention_backend,
     }
     kwargs.update(overrides)
     return LLMEngine(args.model, **kwargs)
@@ -416,6 +417,10 @@ def main() -> None:
     )
     parser.add_argument(
         "--cuda-graphs", action="store_true", help="replay decode steps as CUDA graphs",
+    )
+    parser.add_argument(
+        "--attention-backend", choices=["default", "cudnn"], default="default",
+        help="SDPA kernel for attention; cudnn is experimental (CUDA only)",
     )
     parser.add_argument("--rate", type=float, default=4.0, help="arrivals per second")
     parser.add_argument("--num-blocks", type=int, default=1024)

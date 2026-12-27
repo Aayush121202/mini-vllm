@@ -294,6 +294,10 @@ def main() -> None:
         help="prompt tokens to prefill between decode steps (0 disables chunking)",
     )
     parser.add_argument(
+        "--attention-backend", choices=["default", "cudnn"], default="default",
+        help="SDPA kernel for attention; cudnn is experimental (CUDA only)",
+    )
+    parser.add_argument(
         "--cuda-graphs", action="store_true",
         help="replay decode steps as CUDA graphs (CUDA only; see docs/cuda-graphs.md)",
     )
@@ -311,6 +315,7 @@ def main() -> None:
         enable_prefix_cache=not args.no_prefix_cache,
         prefill_chunk_tokens=args.prefill_chunk_tokens or None,
         cuda_graphs=args.cuda_graphs,
+        attention_backend=args.attention_backend,
     )
     engine.get_tokenizer()  # load before serving so the first request is not slow
     print(repr(engine.runner))

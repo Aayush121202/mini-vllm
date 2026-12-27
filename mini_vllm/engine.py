@@ -15,7 +15,7 @@ import torch
 from mini_vllm.cache import PagedKVCache, build_attn_metadata
 from mini_vllm.config import ModelConfig, parse_dtype
 from mini_vllm.cuda_graphs import DecodeGraphs
-from mini_vllm.model import build_model, resolve_model_path
+from mini_vllm.model import build_model, resolve_model_path, set_attention_backend
 from mini_vllm.request import Request, RequestOutput, SamplingParams
 from mini_vllm.sampler import Sampler
 from mini_vllm.scheduler import Scheduler
@@ -58,11 +58,16 @@ class ModelRunner:
         cuda_graphs: bool = False,
         max_batch: int = 32,
         graph_max_context: int = DEFAULT_GRAPH_MAX_CONTEXT,
+        attention_backend: str = "default",
     ) -> None:
         self.config = config
         self.device = get_device(device)
         self.dtype = parse_dtype(dtype, self.device)
+        if attention_backend != "default" and self.device.type != "cuda":
+            raise ValueError(f"attention backend {attention_backend!r} needs CUDA")
         self.model = build_model(config, self.device, self.dtype)
+        set_attention_backend(self.model, attention_backend)
+        self.attention_backend = attention_backend
         self.cache = PagedKVCache(
             num_layers=config.num_hidden_layers,
             num_blocks=num_blocks,
@@ -146,12 +151,14 @@ class LLMEngine:
         enable_prefix_cache: bool = True,
         prefill_chunk_tokens: int | None = 512,
         cuda_graphs: bool = False,
+        attention_backend: str = "default",
     ) -> None:
         path = resolve_model_path(model_path)
         self.config = ModelConfig.from_json(path)
         self.runner = ModelRunner(
             self.config, device=device, dtype=dtype, num_blocks=num_blocks,
             block_size=block_size, cuda_graphs=cuda_graphs, max_batch=max_num_seqs,
+            attention_backend=attention_backend,
         )
         self.scheduler = Scheduler(
             self.runner.cache,
