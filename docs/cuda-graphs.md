@@ -2,8 +2,9 @@
 
 ## Why
 
-On an L4, a decode step at batch 1 takes about 31 ms, and the GPU is busy for about 1 ms
-of it. The host spends the rest issuing roughly 1,250 kernel launches, about 25 µs each
+On an L4, a decode step at batch 1 takes about 31 ms, and the GPU is idle for about 80%
+of it (22.66 of 28.67 ms at context 128 once RoPE and RMSNorm were fixed, float16,
+`bench/profile_decode.py` at `aa11060`). The host spends the rest issuing roughly 1,250 kernel launches, about 25 µs each
 through Python, ATen and the CUDA runtime (`bench/profile_cpu.py`). A CUDA graph records
 those launches once and replays them with a single call.
 
