@@ -14,6 +14,8 @@ dependencies = [
 
 [project.optional-dependencies]
 serving = ["fastapi", "uvicorn[standard]", "pydantic>=2"]
+# Builds the paged-attention CUDA kernel on first use; also needs nvcc matching torch's CUDA.
+cuda = ["ninja"]
 dev = ["pytest>=8", "pytest-timeout", "ruff", "httpx", "fastapi", "uvicorn[standard]"]
 
 [build-system]
@@ -24,7 +26,7 @@ build-backend = "setuptools.build_meta"
 include = ["mini_vllm*"]
 
 [tool.setuptools.package-data]
-mini_vllm = ["static/*.html"]
+mini_vllm = ["static/*.html", "csrc/*.cu"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
