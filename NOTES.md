@@ -96,7 +96,7 @@ Padding to a graph bucket now costs about nothing. Across 33 batch and context c
 +12% at batch 28, 2,900 tokens. Graphs were faster everywhere except batch 20 to 28 at
 2,900 tokens, where they were 1.00x, 1.00x and 0.93x of eager.
 
-## 2026-12-26: cuDNN attention behind a flag (`32ca436`, `perf/cudnn-attention`)
+## 2026-12-26: cuDNN attention behind a flag (`32ca436`)
 
 ```bash
 python bench/profile_decode.py --dtype float16 [--cuda-graphs] --attention-backend cudnn
@@ -119,7 +119,7 @@ default. Offline throughput with graphs was 853.4 tok/s; its first trial ran at
 
 `test_real_model_cudnn_gives_the_same_greedy_tokens` failed in all four configurations
 (graphs on and off, fp16 and bf16): request r3 parted from the default backend. To see
-why, `bench/compare_backends.py` (on `perf/cudnn-attention`, which it needs) reran that workload under the default, cuDNN and math
+why, `bench/compare_backends.py` reran that workload under the default, cuDNN and math
 backends, recorded every step's logits, and teacher-forced each backend's tokens through
 the model in fp32 with the math backend as the reference.
 
@@ -150,6 +150,29 @@ same splits and the same gaps. A tie-aware version of the test passed in all fou
 configurations on the same run: where the tokens first differ, both picks must be in
 each backend's top two, within 0.0625 (fp16) or 0.25 (bf16) of each other.
 
+### The cuDNN test relaxed, and merged (`56e548c`, merged as `ebfd427`)
+
+For cuDNN only, the exact greedy match was replaced by that tie-aware check, because
+exact matching across backends tests which way a tie breaks (above). The default
+backend's exact-match tests are unchanged. A teacher-forced check was added: every
+backend is fed the fp32 math backend's greedy tokens, prefill then batched decode as
+the engine runs them, and cuDNN's largest logit error against fp32 over all steps must
+be at most 1.2x the default backend's.
+
+```bash
+python -m pytest -q -rs                                   # 144 passed, 0 failed, 0 skipped
+python bench/compare_backends.py --dtype float16 --graphs both    # and --dtype bfloat16
+```
+
+| dtype | default | cuDNN | math | cuDNN / default |
+|---|---:|---:|---:|---:|
+| fp16 | 0.1760 | 0.2072 | 0.1836 | 1.18 |
+| bf16 | 2.9518 | 2.9518 | 3.20 to 3.27 | 1.00 |
+
+Teacher-forced max |logit − fp32| over all steps, the same with graphs on and off,
+except math in bf16 (3.2016 off, 3.2721 on). The fp16 ratio is close to the 1.2 limit.
+The Mac (Apple M5) full suite passed too, with the 16 CUDA-only tests skipped.
+
 ## What a custom paged-attention kernel could still save
 
 From the 2026-12-26 profiles. The floor is reading K and V once at the L4's rated
@@ -177,5 +200,6 @@ for CUDA 12 with torch 2.4 to 2.8.
 
 ## GCP spend
 
-9 runs, 120.7 VM-minutes in total by the Compute audit log, about $1.78 at $0.887/h (L4 $0.691/h, 4 vCPU, 16 GB RAM, 100 GB disk, asia-southeast1 list prices). The two
-cuDNN diagnosis runs were 6.5 and 6.7 minutes of that.
+10 runs, 130.3 VM-minutes in total by the Compute audit log, about $1.93 at $0.887/h
+(L4 $0.691/h, 4 vCPU, 16 GB RAM, 100 GB disk, asia-southeast1 list prices). The two
+cuDNN diagnosis runs took 6.5 and 6.7 minutes and the final cuDNN suite run 9.7.

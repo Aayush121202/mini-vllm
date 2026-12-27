@@ -57,6 +57,8 @@ python bench/benchmark.py offline --num-requests 64 --max-tokens 64 --max-num-se
     --dtype float16 [--cuda-graphs]
 ```
 
+cuDNN attention is available behind `--attention-backend cudnn` (CUDA only, off by default). It makes the batch-32, 2048-token graph step 16.69 ms instead of 26.92, and offline throughput with graphs was 853.4 tok/s against 884.0 for the default (L4, float16, `bench/profile_decode.py --dtype float16 --cuda-graphs --attention-backend cudnn` at `32ca436`). Its greedy tokens can differ from the default backend's at near ties; see [Tests](#tests).
+
 With graphs, serving TPOT p50 fell from 28.1 to 5.9 ms at 2 arrivals/s and from 39.1 to 11.6 ms at 8/s; TTFT p50 stayed 28 to 29 ms (L4, float16, `9671708`, `bench/benchmark.py serving --num-requests 40 --long-every 6 --long-prompt-words 1500 --dtype float16 --rate R [--cuda-graphs]`).
 
 ### Latency under load
@@ -196,8 +198,8 @@ while engine.has_unfinished_requests():
 ## Tests
 
 ```bash
-pytest -m 'not slow'  # 95 fast tests: allocator, scheduler, sampler, model, graphs, server
-pytest -m slow    # 33 more against real weights (~1GB download on first run)
+pytest -m 'not slow'  # 103 fast tests: allocator, scheduler, sampler, model, graphs, server
+pytest -m slow    # 41 more against real weights (~1GB download on first run)
 ```
 
 The T4 results in this README predate the latest scheduler changes. The most important ones:
@@ -214,12 +216,13 @@ The T4 results in this README predate the latest scheduler changes. The most imp
 
 bf16 isn't batch-invariant. On an L4, `test_accelerator_batch_invariance` fails in bf16, on the current code and on the version before chunked prefill alike. Batching moved logits by up to 0.94, and at one token a 0.125 lead, one bf16 step at that magnitude, became an exact tie, so greedy decoding picked the other token. The test passes in fp16 (logits moved by at most 0.07) and fp32 (at most 0.00004). The accelerator tests therefore run in fp16 on CUDA, where the test can still catch a real batching bug.
 
+The cuDNN backend's greedy test is relaxed; the default backend's exact-match tests are not. cuDNN's tokens matched the default backend's except at one near tie per dtype, after the model had already ended its answer: fp32 separated the two candidates by 0.0012 (fp16) and 0.009 (bf16), while every backend's error on that difference, the default's included, reached 0.043 and 0.25 (L4, `bench/compare_backends.py`). The default backend sat on an exact tie both times, so exact matching tested which way a tie broke. The test now requires the tokens to match up to the first split, and at the split both picks to be in both backends' top two and within 0.0625 (fp16) or 0.25 (bf16) of each other. A second test feeds every backend the same tokens and requires cuDNN's largest logit error against fp32 to be at most 1.2x the default backend's: on the L4 it was 0.2072 against 0.1760 in fp16 (1.18x, close to the limit) and 2.9518 for both in bf16.
+
 ## Limitations and roadmap
 
 Not implemented yet:
 
 - **Fused paged-attention kernel.** At long context the block gather and attention are now the largest part of a decode step. On the L4 in float16, a kernel reading K/V in place at full bandwidth could save at most 0.5 to 1.2 ms (8 to 15%) of a graph step at 128 tokens, and up to 11.8 ms (44%) at batch 32, 2048 tokens; [NOTES.md](NOTES.md) has the table. FlashAttention-2 is not a drop-in: its paged cache needs pages of a multiple of 256 tokens (ours are 16), and its wheels stop at torch 2.8. Not started.
-- **cuDNN attention.** Behind `--attention-backend cudnn` on the unmerged branch `perf/cudnn-attention`. It makes the batch-32, 2048-token graph step 16.69 ms instead of 26.92 (L4, float16). Its greedy tokens differ from the default backend's only at near ties, where fp32 itself separates the two candidates by 0.001 to 0.009.
 - **Tensor parallelism.** Single-GPU only. Planned.
 - **Batched prefill, swap-to-CPU, speculative decoding, quantisation.** Preempted requests are recomputed rather than swapped.
 

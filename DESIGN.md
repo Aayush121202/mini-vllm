@@ -151,10 +151,10 @@ CPU, MPS and CUDA in fp16 and bf16). `repeat_kv` survives only as the tests' ref
 With a boolean mask, PyTorch's default CUDA SDPA backend is the memory-efficient
 kernel. FlashAttention refuses masks; cuDNN accepts them and was 7x faster at batch 32,
 context 2048 (1.30 against 9.52 ms of attention, L4, float16). It sits behind
-`--attention-backend cudnn` on `perf/cudnn-attention` and is not the default.
+`--attention-backend cudnn` and is not the default.
 
 Its greedy tokens are not identical to the default backend's, and the reason is
-rounding. `bench/compare_backends.py` on that branch compares default, cuDNN and math
+rounding. `bench/compare_backends.py` compares default, cuDNN and math
 against an fp32 teacher-forced reference. The only splits (fp16 at step 26, bf16 at step
 36 of one request) came at near ties: fp32 separated the two candidates by 0.0012 and
 0.009, while every backend's error on that difference was 0.027 to 0.043 in fp16 and 0.20
@@ -162,7 +162,10 @@ to 0.25 in bf16. The default backend was at an exact tie both times and won by a
 order. PyTorch's own math backend split from it in the same place. [NOTES.md](NOTES.md)
 has the numbers. An exact-match greedy test across backends therefore tests luck at ties.
 A fair test allows a split only where both backends rank the two candidates within a
-dtype's noise of each other.
+dtype's noise of each other, so that is what cuDNN's greedy test now checks, together
+with a teacher-forced bound: cuDNN's largest logit error against fp32 may be at most 1.2x
+the default backend's. On the L4 it was 1.18x in fp16 and 1.00x in bf16, so the fp16 bound
+has little room. The default backend keeps its exact-match tests.
 
 ## dtype policy
 
