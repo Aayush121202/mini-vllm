@@ -200,7 +200,7 @@ while engine.has_unfinished_requests():
 ## Tests
 
 ```bash
-pytest -m 'not slow'  # 233 fast tests: allocator, scheduler, sampler, model, graphs, kernel, server
+pytest -m 'not slow'  # 237 fast tests: allocator, scheduler, sampler, model, graphs, kernel, server
 pytest -m slow    # 53 more against real weights (~1GB download on first run)
 ```
 
