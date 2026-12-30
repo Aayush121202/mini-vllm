@@ -109,6 +109,8 @@ def instrumented(engine: LLMEngine, wrap=_labelled, extra=()):
         wrap_attr(cache, "gather", "kv_gather")
         wrap_attr(cache, "write", "kv_write")
         wrap_attr(model_mod, "repeat_kv", "gqa_expand")
+        # The paged backend's decode attention, counted as attention like SDPA.
+        wrap_attr(model_mod, "paged_attention_decode", "sdpa")
         wrap_attr(model_mod, "apply_rotary", "rope")
         wrap_attr(engine_mod, "build_attn_metadata", "attn_metadata")
         wrap_attr(engine.scheduler, "schedule", "scheduler")
