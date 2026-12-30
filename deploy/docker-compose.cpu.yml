@@ -1,0 +1,26 @@
+# Override for a machine without an NVIDIA GPU (a Mac): CPU torch, float32, small limits.
+#
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.cpu.yml up --build -d
+#
+# 160 blocks = 4 sequences x ceil((512 + 128) / 16), matching loadgen's limits below.
+
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        BASE: ubuntu:24.04
+        TORCH_INDEX: https://download.pytorch.org/whl/cpu
+    image: mini-vllm:cpu
+    command: >-
+      --model Qwen/Qwen2.5-0.5B-Instruct --device cpu --dtype float32
+      --num-blocks 160 --max-num-seqs 4 ${SERVER_EXTRA_ARGS:-}
+    deploy: !reset {}
+
+  loadgen:
+    image: mini-vllm:cpu
+    build: !reset null
+    entrypoint: ["python", "bench/loadgen.py", "--url", "http://server:8000",
+                 "--out", "/results", "--max-input-tokens", "512",
+                 "--max-output-tokens", "128"]
