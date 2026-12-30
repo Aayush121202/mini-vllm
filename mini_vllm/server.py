@@ -4,6 +4,10 @@ One background task drives ``engine.step()``; HTTP handlers only put requests in
 scheduler and read from a per-request queue. Nothing in a request handler ever touches
 the model, which is what keeps one slow client from stalling the batch.
 
+Before the loop serves anything it warms the engine up (see ``warm_up_engine``); until
+that is done ``/ready`` answers 503, so a load balancer sends no traffic to a cold
+server. ``/metrics`` exports Prometheus metrics (mini_vllm/metrics.py).
+
 Run with: ``python -m mini_vllm.server --model Qwen/Qwen2.5-0.5B-Instruct``
 """
 
@@ -15,17 +19,22 @@ import json
 import logging
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
+import torch
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from prometheus_client import CONTENT_TYPE_LATEST
 from pydantic import BaseModel, Field
 
+from mini_vllm.cuda_graphs import batch_bucket, context_bucket
 from mini_vllm.detokenizer import IncrementalDetokenizer
 from mini_vllm.engine import LLMEngine
+from mini_vllm.metrics import ServerMetrics
 from mini_vllm.request import SamplingParams
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -56,6 +65,11 @@ class ChatCompletionRequest(BaseModel):
     seed: int | None = None
     stop: list[str] | str | None = None
     stream: bool = False
+    # OpenAI's field: {"include_usage": true} adds a last chunk carrying token counts.
+    stream_options: dict | None = None
+    # vLLM's extension: generate exactly max_tokens, for load tests that replay a trace's
+    # output lengths. Off by default.
+    ignore_eos: bool = False
 
     def to_sampling_params(self, eos_token_id: int | None) -> SamplingParams:
         return SamplingParams(
@@ -63,15 +77,77 @@ class ChatCompletionRequest(BaseModel):
             top_p=self.top_p,
             top_k=self.top_k,
             max_tokens=self.max_tokens,
-            stop_token_ids=[eos_token_id] if eos_token_id is not None else [],
+            stop_token_ids=(
+                [eos_token_id] if eos_token_id is not None and not self.ignore_eos else []
+            ),
             seed=self.seed,
         )
+
+    @property
+    def include_usage(self) -> bool:
+        return bool((self.stream_options or {}).get("include_usage"))
 
     @property
     def stop_strings(self) -> list[str]:
         if self.stop is None:
             return []
         return [self.stop] if isinstance(self.stop, str) else list(self.stop)
+
+
+def warm_up_engine(engine: LLMEngine) -> dict:
+    """Run every shape the server can meet once, before it takes traffic.
+
+    - one prefill at the longest prompt the pool can hold, so every chunk shape has run;
+    - a decode at each batch bucket that fits the pool;
+    - with CUDA graphs, a graph for every batch bucket up to ``max_num_seqs`` times every
+      context bucket up to the graph limit, so no request ever waits on a recording;
+    - then the prefix cache is emptied, so warm-up prompts cannot make false hits.
+
+    Calls the class's ``step`` rather than the instance attribute: tests replace
+    ``engine.step`` to inject failures, and warm-up must not trip them.
+    """
+    t0 = time.perf_counter()
+    step = type(engine).step.__get__(engine)
+    scheduler, cache = engine.scheduler, engine.runner.cache
+    vocab, block = engine.config.vocab_size, cache.block_size
+
+    def drain() -> None:
+        while engine.has_unfinished_requests():
+            step()
+
+    longest = scheduler.max_seq_len
+    params = SamplingParams(temperature=0.0, max_tokens=1, stop_token_ids=[])
+    engine.add_request("warmup-prefill", [(7 * i + 3) % vocab for i in range(longest)], params)
+    drain()
+
+    max_seqs = scheduler.max_num_seqs
+    sizes = sorted({min(batch_bucket(n), max_seqs) for n in range(1, max_seqs + 1)})
+    decode_sizes = []
+    for size in sizes:
+        # Enough tokens that the batch is still full once the last request is prefilled.
+        out = 2 * size + 2
+        if size * -(-(1 + out) // block) > cache.num_blocks:
+            continue
+        p = SamplingParams(temperature=0.0, max_tokens=out, stop_token_ids=[])
+        for i in range(size):
+            engine.add_request(f"warmup-decode-{size}-{i}", [(i + 1) % vocab], p)
+        drain()
+        decode_sizes.append(size)
+
+    report: dict = {"prefill_tokens": longest, "decode_batches": decode_sizes}
+    graphs = engine.runner.graphs
+    if graphs is not None:
+        batches = sorted({batch_bucket(n) for n in range(1, max_seqs + 1)})
+        blocks = sorted({context_bucket(b) for b in range(1, graphs.max_blocks + 1)})
+        graphs.capture(batches, [b * block for b in blocks])
+        report["graph_buckets"] = len(graphs.buckets)
+        report["graph_captures"] = graphs.stats.captures
+        report["graph_capture_seconds"] = graphs.stats.capture_seconds
+
+    if scheduler.prefix_cache is not None:
+        scheduler.prefix_cache.evict(len(scheduler.prefix_cache.blocks))
+    report["seconds"] = time.perf_counter() - t0
+    return report
 
 
 class AsyncEngine:
@@ -82,12 +158,34 @@ class AsyncEngine:
     loop applies them between steps.
     """
 
-    def __init__(self, engine: LLMEngine) -> None:
+    def __init__(
+        self, engine: LLMEngine, metrics: ServerMetrics | None = None, *, warm_up: bool = True
+    ) -> None:
         self.engine = engine
+        self.metrics = metrics or ServerMetrics(engine)
+        self.warm_up = warm_up
+        self.ready = False
         self.queues: dict[str, asyncio.Queue] = {}
         self._commands: list[tuple] = []
         self._task: asyncio.Task | None = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="engine")
+        self._cuda = engine.runner.device.type == "cuda"
+        self._gpu_events: deque = deque()
+        # What each step was and whom it preempted, seen by wrapping the scheduler's
+        # schedule() rather than adding state to the engine.
+        self._step_kind: str | None = None
+        self.preemptions: dict[str, int] = {}
+        schedule = engine.scheduler.schedule
+
+        def watched_schedule():
+            out = schedule()
+            self._step_kind = ("prefill" if out.is_prefill else "decode") if out else None
+            for request in out.preempted:
+                rid = request.request_id
+                self.preemptions[rid] = self.preemptions.get(rid, 0) + 1
+            return out
+
+        engine.scheduler.schedule = watched_schedule
 
     def start(self) -> None:
         self._task = asyncio.get_running_loop().create_task(self._run())
@@ -98,6 +196,11 @@ class AsyncEngine:
             with suppress(asyncio.CancelledError):
                 await self._task
         self._executor.shutdown(wait=True)
+
+    def num_waiting(self) -> int:
+        """Requests not yet running: in the scheduler's queue or about to be added."""
+        adds = sum(1 for method, *_ in self._commands if method == self.engine.add_request)
+        return len(self.engine.scheduler.waiting) + adds
 
     def _apply_commands(self) -> None:
         commands, self._commands = self._commands, []
@@ -110,15 +213,50 @@ class AsyncEngine:
                 if queue is not None:
                     queue.put_nowait(EngineError(str(exc)))
 
+    def _timed_step(self):
+        events = None
+        if self._cuda:
+            events = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+            events[0].record()
+        t0 = time.perf_counter()
+        outputs = self.engine.step()
+        host = time.perf_counter() - t0
+        if events is not None:
+            events[1].record()
+        return outputs, self._step_kind, host, events
+
+    def _observe_gpu_steps(self) -> None:
+        # Only events the GPU has passed: query() never blocks the loop.
+        while self._gpu_events and self._gpu_events[0][2].query():
+            kind, start, end = self._gpu_events.popleft()
+            self.metrics.step_gpu.labels(kind).observe(start.elapsed_time(end) / 1000)
+
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()
+        if self.warm_up:
+            try:
+                report = await loop.run_in_executor(self._executor, warm_up_engine, self.engine)
+            except Exception:
+                logger.exception("warm-up failed; /ready stays 503")
+                report = None
+            if report is not None:
+                logger.info("warm-up done: %s", json.dumps(report))
+                self.metrics.mark_ready(report)
+                self.ready = True
+        else:
+            self.metrics.mark_ready({})
+            self.ready = True
         while True:
             self._apply_commands()
+            if self._gpu_events:
+                self._observe_gpu_steps()
             if not self.engine.has_unfinished_requests():
                 await asyncio.sleep(IDLE_POLL_SECONDS)
                 continue
             try:
-                outputs = await loop.run_in_executor(self._executor, self.engine.step)
+                outputs, kind, host, events = await loop.run_in_executor(
+                    self._executor, self._timed_step
+                )
             except Exception:
                 # Fail what was in flight and keep serving, rather than letting this
                 # task die and leave every client waiting forever.
@@ -127,34 +265,68 @@ class AsyncEngine:
                 for queue in self.queues.values():
                     queue.put_nowait(EngineError("generation failed"))
                 continue
+            if kind is not None:
+                self.metrics.step.labels(kind).observe(host)
+                if events is not None:
+                    self._gpu_events.append((kind, *events))
             for output in outputs:
                 queue = self.queues.get(output.request_id)
                 if queue is not None:
                     queue.put_nowait(output)
 
-    async def generate(self, prompt_token_ids, params, stop_strings) -> AsyncIterator:
-        request_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    async def generate(
+        self,
+        prompt_token_ids,
+        params,
+        stop_strings,
+        *,
+        request_id: str | None = None,
+        received: float | None = None,
+        usage: dict | None = None,
+    ) -> AsyncIterator:
+        """Yield (text, finish_reason) pairs.
+
+        ``usage`` is filled in as tokens arrive, from the engine's own token ids, not by
+        re-tokenizing text. ``received`` (perf_counter) is when the HTTP request arrived;
+        TTFT and end-to-end latency count from it.
+        """
+        request_id = request_id or f"chatcmpl-{uuid.uuid4().hex[:24]}"
+        received = time.perf_counter() if received is None else received
+        usage = {} if usage is None else usage
+        usage.update(prompt_tokens=len(prompt_token_ids), completion_tokens=0)
         queue: asyncio.Queue = asyncio.Queue()
         self.queues[request_id] = queue
         detok = IncrementalDetokenizer(self.engine.get_tokenizer(), stop_strings=stop_strings)
         self._commands.append((self.engine.add_request, request_id, prompt_token_ids, params))
+        first = last = None
+        finish_reason = None
 
         try:
             while True:
                 output = await queue.get()
                 if isinstance(output, EngineError):
                     raise output
+                if output.new_token_ids:
+                    now = time.perf_counter()
+                    if first is None:
+                        first = now
+                    else:
+                        self.metrics.itl.observe(now - last)
+                    last = now
+                    usage["completion_tokens"] += len(output.new_token_ids)
                 for token_id in output.new_token_ids:
                     text = detok.add_token(token_id)
                     if text:
                         yield text, None
                 if detok.stopped:
+                    finish_reason = "stop"
                     yield "", "stop"
                     return
                 if output.finished:
                     tail = detok.flush()
                     if tail:
                         yield tail, None
+                    finish_reason = output.finish_reason
                     yield "", output.finish_reason
                     return
         finally:
@@ -163,10 +335,35 @@ class AsyncEngine:
             # occupying a batch slot and burning compute until it hit max_tokens.
             self.queues.pop(request_id, None)
             self._commands.append((self.engine.abort, request_id))
+            self._record(request_id, received, first, last, usage, finish_reason)
+
+    def _record(self, request_id, received, first, last, usage, finish_reason) -> None:
+        n = usage["completion_tokens"]
+        record = {
+            "request_id": request_id,
+            "prompt_tokens": usage["prompt_tokens"],
+            "completion_tokens": n,
+            "ttft": None if first is None else first - received,
+            "tpot": (last - first) / (n - 1) if first is not None and n > 1 else None,
+            "e2e": time.perf_counter() - received,
+            "finish_reason": finish_reason or "abort",
+            "preemptions": self.preemptions.pop(request_id, 0),
+        }
+        self.metrics.observe_request(record)
+        logger.info("request %s", json.dumps(record))
 
 
-def build_app(engine: LLMEngine, served_model_name: str) -> FastAPI:
-    async_engine = AsyncEngine(engine)
+def build_app(
+    engine: LLMEngine,
+    served_model_name: str,
+    *,
+    warm_up: bool = True,
+    max_waiting: int | None = None,
+) -> FastAPI:
+    """``max_waiting``: refuse new requests with 429 once this many are waiting for
+    admission, rather than let queueing delay grow without bound. None means never."""
+    metrics = ServerMetrics(engine)
+    async_engine = AsyncEngine(engine, metrics, warm_up=warm_up)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -175,6 +372,7 @@ def build_app(engine: LLMEngine, served_model_name: str) -> FastAPI:
         await async_engine.stop()
 
     app = FastAPI(title="mini-vllm", lifespan=lifespan)
+    app.state.async_engine = async_engine
 
     @app.get("/", include_in_schema=False)
     async def index():
@@ -185,9 +383,19 @@ def build_app(engine: LLMEngine, served_model_name: str) -> FastAPI:
     async def health():
         return {"status": "ok"}
 
+    @app.get("/ready")
+    async def ready():
+        if not async_engine.ready:
+            return JSONResponse({"status": "warming up"}, status_code=503)
+        return {"status": "ready", "warm_up": metrics.warm_up}
+
     @app.get("/stats")
     async def stats():
         return engine.stats()
+
+    @app.get("/metrics", include_in_schema=False)
+    async def prometheus_metrics():
+        return Response(metrics.render(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/v1/models")
     async def models():
@@ -198,6 +406,7 @@ def build_app(engine: LLMEngine, served_model_name: str) -> FastAPI:
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: ChatCompletionRequest):
+        received = time.perf_counter()
         tokenizer = engine.get_tokenizer()
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
@@ -211,15 +420,30 @@ def build_app(engine: LLMEngine, served_model_name: str) -> FastAPI:
         try:
             engine.scheduler.validate_prompt(len(prompt_token_ids))
         except ValueError as exc:
+            metrics.rejected.labels("prompt_too_long").inc()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if max_waiting is not None and async_engine.num_waiting() >= max_waiting:
+            metrics.rejected.labels("queue_full").inc()
+            raise HTTPException(
+                status_code=429,
+                detail=f"{max_waiting} requests already waiting; retry later",
+                headers={"Retry-After": "1"},
+            )
         params = request.to_sampling_params(tokenizer.eos_token_id)
-        stream = async_engine.generate(prompt_token_ids, params, request.stop_strings)
         created = int(time.time())
         request_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+        usage: dict = {}
+        stream = async_engine.generate(
+            prompt_token_ids, params, request.stop_strings,
+            request_id=request_id, received=received, usage=usage,
+        )
 
         if request.stream:
             return StreamingResponse(
-                _stream_chunks(stream, request_id, created, served_model_name),
+                _stream_chunks(
+                    stream, request_id, created, served_model_name,
+                    usage if request.include_usage else None,
+                ),
                 media_type="text/event-stream",
             )
 
@@ -244,18 +468,28 @@ def build_app(engine: LLMEngine, served_model_name: str) -> FastAPI:
                         "finish_reason": finish_reason,
                     }
                 ],
-                "usage": {
-                    "prompt_tokens": len(prompt_token_ids),
-                    "completion_tokens": len(tokenizer(content).input_ids),
-                    "total_tokens": len(prompt_token_ids) + len(tokenizer(content).input_ids),
-                },
+                "usage": _usage(usage),
             }
         )
 
     return app
 
 
-async def _stream_chunks(stream, request_id: str, created: int, model: str) -> AsyncIterator[str]:
+def _usage(usage: dict) -> dict:
+    """Token counts from the engine: the prompt ids it scheduled, the tokens it made."""
+    return {
+        "prompt_tokens": usage["prompt_tokens"],
+        "completion_tokens": usage["completion_tokens"],
+        "total_tokens": usage["prompt_tokens"] + usage["completion_tokens"],
+    }
+
+
+async def _stream_chunks(
+    stream, request_id: str, created: int, model: str, usage: dict | None = None
+) -> AsyncIterator[str]:
+    """SSE chunks. With ``usage`` (stream_options.include_usage), a last chunk carries
+    the token counts, with empty choices, as OpenAI's API does."""
+
     def chunk(delta: dict, finish_reason: str | None) -> str:
         payload = {
             "id": request_id,
@@ -275,6 +509,14 @@ async def _stream_chunks(stream, request_id: str, created: int, model: str) -> A
                 yield chunk({}, finish_reason)
     except EngineError as exc:
         yield f"data: {json.dumps({'error': {'message': str(exc)}})}\n\n"
+        yield "data: [DONE]\n\n"
+        return
+    if usage is not None:
+        payload = {
+            "id": request_id, "object": "chat.completion.chunk", "created": created,
+            "model": model, "choices": [], "usage": _usage(usage),
+        }
+        yield f"data: {json.dumps(payload)}\n\n"
     yield "data: [DONE]\n\n"
 
 
@@ -302,7 +544,19 @@ def main() -> None:
         "--cuda-graphs", action="store_true",
         help="replay decode steps as CUDA graphs (CUDA only; see docs/cuda-graphs.md)",
     )
+    parser.add_argument(
+        "--max-waiting", type=int, default=None,
+        help="answer 429 once this many requests wait for admission (default: never)",
+    )
+    parser.add_argument(
+        "--no-warm-up", dest="warm_up", action="store_false",
+        help="serve at once instead of warming up first (/ready is 200 immediately)",
+    )
+    parser.add_argument("--log-level", default="info")
     args = parser.parse_args()
+    logging.basicConfig(
+        level=args.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s"
+    )
 
     import uvicorn
 
@@ -320,7 +574,8 @@ def main() -> None:
     )
     engine.get_tokenizer()  # load before serving so the first request is not slow
     print(repr(engine.runner))
-    uvicorn.run(build_app(engine, args.model), host=args.host, port=args.port)
+    app = build_app(engine, args.model, warm_up=args.warm_up, max_waiting=args.max_waiting)
+    uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
 
 
 if __name__ == "__main__":
