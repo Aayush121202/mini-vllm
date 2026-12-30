@@ -59,7 +59,7 @@ python bench/benchmark.py offline --num-requests 64 --max-tokens 64 --max-num-se
 
 cuDNN attention is available behind `--attention-backend cudnn` (CUDA only, off by default). It makes the batch-32, 2048-token graph step 16.69 ms instead of 26.92, and offline throughput with graphs was 853.4 tok/s against 884.0 for the default (L4, float16, `bench/profile_decode.py --dtype float16 --cuda-graphs --attention-backend cudnn` at `32ca436`). Its greedy tokens can differ from the default backend's at near ties; see [Tests](#tests).
 
-Our paged decode kernel is behind `--attention-backend paged`: **experimental, CUDA only, off by default**. It reads K/V through the block table without the copy, and passes the full suite (263 tests on the L4). It is not yet faster where it matters. With graphs it is slower than cuDNN at every batch and context measured, and slower than the default everywhere except batch 32, context 2048 (24.81 ms against 26.61; cuDNN 16.51). The worst case is batch 1, context 2048: 19.95 ms against 8.08 default and 6.16 cuDNN. Its GPU time barely grows with batch (14.1 ms per step at batch 1, 17.1 ms at batch 32, context 2048), so it is latency-bound: each thread block walks a whole context alone. Eager steps are 3.8 to 5.3 ms faster than the default, but only because eager is launch-bound and the kernel replaces several launches. Offline throughput with graphs was 864.1 tok/s against 867.7 default and 830.7 cuDNN (L4, float16, `c6290f7`, `bench/profile_decode.py --dtype float16 [--cuda-graphs] --attention-backend paged`; [NOTES.md](NOTES.md) has every config).
+Our paged decode kernel is behind `--attention-backend paged`: **experimental, CUDA only, off by default**. It reads K/V through the block table without the copy, splits each context into 256-token partitions across thread blocks, and passes the full suite (286 tests on the L4). With graphs at context 2048 it beats the default at every batch size, 1.22x at batch 1 (6.71 against 8.17 ms) up to 2.31x at batch 32 (11.52 against 26.57 ms), and beats cuDNN at batch 8, 16 and 32 (1.08x, 1.23x, 1.47x; 11.52 against 16.89 ms at batch 32). It is not faster everywhere. At batch 1 it ties cuDNN (6.71 against 6.46 ms at context 2048, within cuDNN's run-to-run variation), and it is slightly slower than the default at batch 1, context 512 (by 0.22 ms) and batch 8, context 128 (by 0.28 ms), where attention is a small part of the step. At batch 32, context 2048 its 24 layers took 3.47 ms of GPU time, 232 GB/s of K/V. Offline throughput with graphs was 893.1 tok/s against 875.0 default and 824.3 cuDNN (L4, float16, `d079e96`, `bench/profile_decode.py --dtype float16 --cuda-graphs --attention-backend paged`; [NOTES.md](NOTES.md) has every config, and the first version's slower results).
 
 With graphs, serving TPOT p50 fell from 28.1 to 5.9 ms at 2 arrivals/s and from 39.1 to 11.6 ms at 8/s; TTFT p50 stayed 28 to 29 ms (L4, float16, `9671708`, `bench/benchmark.py serving --num-requests 40 --long-every 6 --long-prompt-words 1500 --dtype float16 --rate R [--cuda-graphs]`).
 
@@ -200,7 +200,7 @@ while engine.has_unfinished_requests():
 ## Tests
 
 ```bash
-pytest -m 'not slow'  # 210 fast tests: allocator, scheduler, sampler, model, graphs, kernel, server
+pytest -m 'not slow'  # 233 fast tests: allocator, scheduler, sampler, model, graphs, kernel, server
 pytest -m slow    # 53 more against real weights (~1GB download on first run)
 ```
 
@@ -224,7 +224,7 @@ The cuDNN backend's greedy test is relaxed; the default backend's exact-match te
 
 Not implemented yet:
 
-- **Fused paged-attention kernel: decode only, experimental, slower than cuDNN.** At long context the block gather and attention are the largest part of a decode step. On the L4 in float16, a kernel reading K/V in place at full bandwidth could save at most 0.5 to 1.2 ms (8 to 15%) of a graph step at 128 tokens, and up to 11.8 ms (44%) at batch 32, 2048 tokens; [NOTES.md](NOTES.md) has the table. The first version, behind `--attention-backend paged`, is correct but latency-bound and slower than the default in most graph configs (see [Results](#results)). Splitting the context across thread blocks and processing several tokens per warp is next; see [docs/paged-attention.md](docs/paged-attention.md). FlashAttention-2 is not a drop-in: its paged cache needs pages of a multiple of 256 tokens (ours are 16), and its wheels stop at torch 2.8.
+- **Fused paged-attention kernel: decode only, experimental.** Behind `--attention-backend paged`. With graphs it beats the default at context 2048 at every batch size and cuDNN at batch 8 to 32; at batch 1 it ties cuDNN, where two launches per layer (partition and merge) set a floor of about 28 µs per call (see [Results](#results) and [docs/paged-attention.md](docs/paged-attention.md)). Not done: prefill through the kernel, and making it the default. FlashAttention-2 is not a drop-in: its paged cache needs pages of a multiple of 256 tokens (ours are 16), and its wheels stop at torch 2.8.
 - **Tensor parallelism.** Single-GPU only. Planned.
 - **Batched prefill, swap-to-CPU, speculative decoding, quantisation.** Preempted requests are recomputed rather than swapped.
 

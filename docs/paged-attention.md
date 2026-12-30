@@ -111,7 +111,26 @@ time was 14.1 ms a step at batch 1 and 17.1 ms at batch 32 (context 2048): it ha
 grows with batch, because a single block per (sequence, KV head) walks the whole
 context one token per warp at a time. [NOTES.md](../NOTES.md) has every config.
 
+## Measured: version 2
+
+On the L4 in float16 at `d079e96`, the full suite passed (286 tests). With CUDA graphs,
+at context 2048 the paged backend's step was 6.71, 7.84, 8.97 and 11.52 ms at batch 1,
+8, 16 and 32, against 8.17, 10.78, 15.48 and 26.57 for the default and 6.46, 8.47,
+10.99 and 16.89 for cuDNN. It beats the default at every batch size there, and cuDNN
+at batch 8 to 32. At batch 1 it ties cuDNN. At small contexts all three are within
+about 0.3 ms, and paged is slightly behind the default at batch 1, context 512 and
+batch 8, context 128.
+
+At batch 32, context 2048 the kernel's 24 layers took 3.47 ms of GPU time against
+17.14 ms for version 1: 232 GB/s of K/V, 77% of the L4's rated 300. At batch 1 one
+call costs about 28 µs whatever the context from 512 to 4,096 tokens, against 14 to
+17 µs for cuDNN: two launches per layer and a grid of 4 to 32 blocks.
+
 ## Not yet
 
-- **Version 2 on a GPU.** Written and reviewed, not yet compiled or measured.
+- **Batch 1.** Fusing the merge into the partition kernel (the last block to finish
+  a sequence merges it), or smaller partitions at small batch, would cut the fixed
+  ~28 µs per call where cuDNN still ties it.
+- **Default backend.** It stays opt-in until it wins or ties everywhere and has run in
+  serving.
 - **Prefill** (`start > 0`, many query tokens).
