@@ -393,6 +393,87 @@ full 24-layer forward pass. They also make extra prefill shapes, which feeds the
 caveat. Rounding the remainder up, or skipping it, is a possible scheduler change; it
 has not been made.
 
+## 2026-12-30: the compose stack on the L4, capacity under an SLO (`821fb3a`)
+
+NVIDIA L4 (driver 580.196.07), float16, torch 2.16.0+cu132 inside the
+`nvidia/cuda:13.2.1-devel-ubuntu24.04` image built from the repo's `Dockerfile`, on a
+`g2-standard-4` VM (4 vCPU, 16 GB). The CUDA 13.2 container ran on driver 580 without
+`NVIDIA_DISABLE_REQUIRE`. Inside the built image the paged kernel compiled with nvcc
+(sm_89) and `pytest tests/test_paged_attention.py tests/test_paged_backend.py
+tests/test_metrics.py tests/test_loadgen.py` gave 161 passed.
+
+The stack is `deploy/docker-compose.yml`: server (`--dtype float16 --cuda-graphs
+--num-blocks 8192 --max-num-seqs 32`, prefix cache on), Prometheus scraping every 1 s,
+Grafana and its renderer. Warm-up before `/ready` returned 200 recorded all 140 graph
+buckets (batch 1-32 × context up to 4,096) in 12.9 s (default) and 10.7 s (paged); the
+server was healthy about 35 s after start. Each point is one loadgen run:
+
+```bash
+ATTENTION_BACKEND=default docker compose -f deploy/docker-compose.yml --profile screenshots up -d
+ATTENTION_BACKEND=default docker compose -f deploy/docker-compose.yml run --rm --no-deps loadgen \
+  --mode trace --trace conv --seed 0 --num-requests 200 --slo-ttft-ms 1000 --slo-itl-ms 100 --rate R
+```
+
+200 requests from the Azure 2023 conversation trace, time-scaled to each mean rate, the
+same requests and arrival pattern for every run. Inputs p50 898, p90 1,316 tokens; 10
+inputs over 3,072 tokens were clipped to 3,072 and 4 raised to the minimum; outputs p50
+183, max 594, none clipped; `ignore_eos`, so every request produced exactly its trace
+length (0 off target). SLO: TTFT p99 ≤ 1,000 ms and ITL p99 ≤ 100 ms. The four sweeps
+ran in the order default, paged, paged, default, with screenshots rendered only between
+sweeps. Default failed at 2/s in its first sweep, so 1/s was added to both default sweeps.
+
+| rate | s1 default TTFT p99 / ITL p99 | s4 default | s2 paged | s3 paged |
+|---:|---|---|---|---|
+| 1 | 273 / 47.7 ms ✓ | 288 / 52.2 ms ✓ | not run | not run |
+| 2 | 4,583 / 76.2 ms | 5,155 / 83.8 ms | 340 / 66.0 ms ✓ | 368 / 67.7 ms ✓ |
+| 4 | 18,338 / 92.9 ms | 18,763 / 92.0 ms | 6,412 / 73.3 ms | 6,360 / 72.4 ms |
+| 8 | 31,386 / 94.8 ms | 31,461 / 96.3 ms | 15,092 / 76.8 ms | 15,270 / 75.8 ms |
+| 16 | 41,642 / 103.2 ms | 41,131 / 99.0 ms | 22,637 / 86.4 ms | 22,489 / 90.7 ms |
+
+| rate | s1 / s4 default TPOT p50 | s2 / s3 paged TPOT p50 | s1 / s4 default out tok/s | s2 / s3 paged out tok/s |
+|---:|---:|---:|---:|---:|
+| 2 | 20.5 / 22.2 ms | 10.0 / 10.4 ms | 440 / 436 | 457 / 457 |
+| 4 | 31.0 / 31.2 ms | 17.5 / 17.6 ms | 622 / 619 | 791 / 791 |
+| 8 | 36.6 / 36.9 ms | 21.0 / 21.2 ms | 742 / 741 | 1,061 / 1,060 |
+| 16 | 38.8 / 38.5 ms | 23.9 / 23.9 ms | 767 / 771 | 1,191 / 1,192 |
+
+Rates 6, 10 and 12 are in `results/s*_summary.md`. TTFT p99 over 200 requests is the
+third-slowest request.
+
+- **Capacity at this SLO: default 1/s, paged 2/s**, the same in both repeats of each.
+  Neither met it at the next tested rate. Between the two repeats of one backend, TTFT
+  p99 moved by at most 12.5% (default, 2/s), TPOT p50 by at most 8% and throughput by
+  at most 1%. Comparing default's better repeat with paged's worse one, default's TPOT
+  p50 is 1.6-2.0x paged's and its TTFT p99 1.8-12x, and paged produces 5% (2/s) to 56%
+  (16/s) more tokens per second, so the difference is measurable at every rate.
+- **TTFT, not ITL, sets the limit.** ITL p99 stayed under 100 ms for paged at every rate
+  (max 90.7 ms) and for default up to 10/s; at 12/s and 16/s default's first sweep
+  went over (101.3 and 103.2 ms) and its second stayed just under (99.1 and 99.0 ms). TTFT p99 grows from queueing: the waiting queue peaked at
+  127-128 requests (default) and 103 (paged), with all 32 running slots full. Default's
+  output throughput levels off at about 765 tok/s by 10/s, paged's at about 1,190 tok/s.
+- **No preemptions, no graph recordings after warm-up, no 429s or 400s** in any run.
+- **Client against server TTFT:** the client's mean TTFT was 4-12 ms above the server's,
+  largest at 16/s
+  (HTTP, SSE and the loadgen container).
+- **Every request hit the prefix cache for one 16-token block**: Qwen's chat template
+  inserts the same default system prompt when none is given. 3,200 cached prompt tokens
+  per 200 requests, under 2% of the prompt tokens.
+- **The KV-use panel is not a pressure signal.** It reached 100% in every sweep, and read
+  95% at the end of a sweep with nothing running: the gauge counts blocks the prefix
+  cache keeps after a request finishes, which are evicted only when a new allocation
+  needs them. No preemption happened. A separate gauge for evictable cached blocks would
+  make this panel useful.
+- **Shared CPUs.** Loadgen, Prometheus, Grafana and the renderer ran on the same 4 vCPUs
+  as the server. Sampled every 15 s with `docker stats`: server mean 77% of one vCPU
+  (p90 104%, max 115%); loadgen 13-22% mean; renderer 14% mean, peaks of 276% while
+  rendering between sweeps; Grafana and Prometheus under 5% mean. `vmstat` over the whole
+  run: 68% idle on average, 5% at the lowest. The server's step loop is one Python
+  thread, so a vCPU near 100% for it is the expected ceiling, and the host was not
+  saturated overall; contention between containers was not measured directly.
+
+Raw results, Prometheus series for all 12 panels and the Grafana PNGs per sweep are in
+`~/mini-vllm-results/l4-compose/` (not in the repo).
+
 ## What a custom paged-attention kernel could still save
 
 From the 2026-12-26 profiles. The floor is reading K and V once at the L4's rated
@@ -440,9 +521,9 @@ Run 3: NVIDIA L4, torch 2.16.0+cu132, cuDNN 92801, nvcc 13.2 (V13.2.86), built w
 
 ## GCP spend
 
-17 runs, 247.6 VM-minutes in total by the Compute audit log, about $3.66 at $0.887/h
+18 runs, 307.6 VM-minutes in total by the Compute audit log, about $4.55 at $0.887/h
 (L4 $0.691/h, 4 vCPU, 16 GB RAM, 100 GB disk, asia-southeast1 list prices). The two
 cuDNN diagnosis runs took 6.5 and 6.7 minutes and the final cuDNN suite run 9.7. The
 three kernel correctness runs took 11.2, 7.0 and 12.9 (about $0.46), and the paged
 benchmark run 21.0 ($0.31). Kernel v2: the run that did not compile took 11.3
-($0.17), the full run 19.0 ($0.28). The long-context serving run took 34.9 ($0.52).
+($0.17), the full run 19.0 ($0.28). The long-context serving run took 34.9 ($0.52), and the compose stack run 60.0 ($0.89).

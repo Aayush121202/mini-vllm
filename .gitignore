@@ -10,3 +10,6 @@ build/
 models/
 *.safetensors
 .DS_Store
+
+# loadgen output from the compose stack
+deploy/results/

@@ -1,0 +1,103 @@
+# mini-vllm on one NVIDIA GPU, with Prometheus and Grafana.
+#
+#   docker compose -f deploy/docker-compose.yml up --build -d
+#   open http://127.0.0.1:3000            # Grafana, dashboard "mini-vllm"
+#   docker compose -f deploy/docker-compose.yml --profile load run --rm loadgen \
+#     --rates 1 2 4 --slo-ttft-ms 1000 --slo-itl-ms 100
+#
+# Needs the NVIDIA Container Toolkit on the host. On a Mac, add the CPU override:
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.cpu.yml up --build -d
+#
+# Ports bind to 127.0.0.1 only: on a VM, reach them through an SSH tunnel.
+
+x-image: &image
+  build:
+    context: ..
+    dockerfile: Dockerfile
+  image: mini-vllm:gpu
+
+services:
+  server:
+    <<: *image
+    # 8192 blocks = 32 sequences x ceil(4096 / 16): every request fits at the longest
+    # loadgen allows (3072 in + 1024 out), so KV capacity cannot force a preemption.
+    command: >-
+      --model Qwen/Qwen2.5-0.5B-Instruct --dtype float16 --cuda-graphs
+      --num-blocks 8192 --max-num-seqs 32
+      --attention-backend ${ATTENTION_BACKEND:-default} ${SERVER_EXTRA_ARGS:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - models:/models
+      - torch-extensions:/cache/torch_extensions
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      - server
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/mini-vllm.json
+      # PNG rendering through the renderer service (profile "screenshots"); without it,
+      # Grafana still runs and only /render fails.
+      GF_RENDERING_SERVER_URL: http://renderer:8081/render
+      GF_RENDERING_CALLBACK_URL: http://grafana:3000/
+      # Shared between Grafana and the renderer on the compose network only; Grafana
+      # refuses its built-in default. Override with RENDERER_TOKEN.
+      GF_RENDERING_RENDERER_TOKEN: ${RENDERER_TOKEN:-mini-vllm-local-renderer}
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+
+  # Renders dashboard PNGs for deploy/export.py. Started only with --profile screenshots.
+  renderer:
+    image: grafana/grafana-image-renderer:v5.12.15
+    profiles: [screenshots]
+    environment:
+      AUTH_TOKEN: ${RENDERER_TOKEN:-mini-vllm-local-renderer}
+
+  # Not started by `up`; run with --profile load. Waits for /ready itself as well.
+  loadgen:
+    <<: *image
+    profiles: [load]
+    # The image's health check probes a server inside the container; loadgen has none.
+    healthcheck:
+      disable: true
+    entrypoint: ["python", "bench/loadgen.py", "--url", "http://server:8000",
+                 "--out", "/results"]
+    command: ["--rates", "1"]
+    volumes:
+      - models:/models
+      - ./results:/results
+    depends_on:
+      server:
+        condition: service_healthy
+
+volumes:
+  models:
+  torch-extensions:
+  prometheus-data:

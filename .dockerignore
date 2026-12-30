@@ -1,0 +1,12 @@
+.git
+.venv
+**/__pycache__
+*.egg-info
+.pytest_cache
+.ruff_cache
+PLAN.md
+results
+bench/results
+*.bundle
+deploy
+docs
