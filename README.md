@@ -193,6 +193,10 @@ while engine.has_unfinished_requests():
 
 `GET /stats` returns live scheduler state.
 
+## Deployment
+
+`deploy/` runs the server in a container with Prometheus and Grafana, and `bench/loadgen.py` replays a real traffic trace against it to find the highest rate that meets a latency SLO. On one L4 in float16 (Azure conversation trace, SLO TTFT p99 ≤ 1 s and ITL p99 ≤ 100 ms) that was 1 req/s with the default backend and 2 req/s with the experimental paged backend. Setup, metrics, the dashboard and known limitations: [docs/deployment.md](docs/deployment.md).
+
 ## Running on a GPU
 
 [`bench/kaggle.ipynb`](bench/kaggle.ipynb) runs the full test suite and benchmarks on Kaggle (Accelerator: GPU T4 x2) or Colab, including logit parity against HuggingFace on CUDA. Both free tiers are Turing (sm_75), which is why attention is implemented directly rather than relying on FlashAttention-2 (Ampere or newer).

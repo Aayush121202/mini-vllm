@@ -406,12 +406,14 @@ The stack is `deploy/docker-compose.yml`: server (`--dtype float16 --cuda-graphs
 --num-blocks 8192 --max-num-seqs 32`, prefix cache on), Prometheus scraping every 1 s,
 Grafana and its renderer. Warm-up before `/ready` returned 200 recorded all 140 graph
 buckets (batch 1-32 × context up to 4,096) in 12.9 s (default) and 10.7 s (paged); the
-server was healthy about 35 s after start. Each point is one loadgen run:
+server was healthy about 35 s after start. One loadgen invocation per sweep, which waits
+for the server to go idle between rates:
 
 ```bash
 ATTENTION_BACKEND=default docker compose -f deploy/docker-compose.yml --profile screenshots up -d
-ATTENTION_BACKEND=default docker compose -f deploy/docker-compose.yml run --rm --no-deps loadgen \
-  --mode trace --trace conv --seed 0 --num-requests 200 --slo-ttft-ms 1000 --slo-itl-ms 100 --rate R
+ATTENTION_BACKEND=default docker compose -f deploy/docker-compose.yml --profile load run --rm --no-deps loadgen \
+  --mode trace --trace conv --seed 0 --num-requests 200 --slo-ttft-ms 1000 --slo-itl-ms 100 \
+  --label s1_default --rates 2 4 6 8 10 12 16   # default sweeps: --rates 1 2 4 ... 16
 ```
 
 200 requests from the Azure 2023 conversation trace, time-scaled to each mean rate, the
