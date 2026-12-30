@@ -318,6 +318,81 @@ Offline with graphs, median of 3: default 875.0 tok/s, cuDNN 824.3, paged 893.1.
 `nvidia-smi` memory: 1690, 1694 and 1668 MiB. Eager paged steps were 21.89 ms (batch 1,
 context 128) to 31.27 ms (batch 32, context 2048), with peak extra memory 8 to 28 MiB.
 
+## 2026-12-30: long-context serving, default vs cuDNN vs paged (`66a1086`)
+
+NVIDIA L4, float16, torch 2.16.0+cu132, cuDNN 92801, nvcc 13.2. Before the benchmark the
+VM ran `pytest -q -rs tests/test_paged_attention.py tests/test_paged_backend.py
+tests/test_long_context_serving.py`: 146 passed.
+
+```bash
+python bench/long_context_serving.py --dtype float16 --out results/long_context
+```
+
+48 requests per run, prompts of 1,500 to 3,000 tokens (exact token counts), outputs of 64
+to 256 tokens, Poisson arrivals, greedy, prefix cache off. One process holds three
+engines, all with CUDA graphs, 512-token chunked prefill, `max_num_seqs` 32 and 8,192
+blocks. Each trial runs rates 1, 2, 4 and 8, and at each rate the three backends in a
+rotating order, on the same prompts and arrivals. Before timing, each engine ran four
+long requests and recorded a graph for every batch bucket and every context bucket from
+1,500 to 3,256 tokens (56 graphs). TTFT counts from the scheduled arrival, so a request
+that arrives during a step includes its wait. Peak GPU memory (nvidia-smi) was 10.4 GB.
+
+Median of 3 trials, with min-max in brackets:
+
+| rate | backend | TTFT p50 ms | TTFT p99* ms | TPOT p50 ms | TPOT p99* ms | ITL p99 ms | out tok/s |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | default | 177 [175-179] | 406 [396-433] | 11.87 | 17.61 | 39.1 | 167 [161-181] |
+| 1 | cuDNN | 29,982 [9,788-64,137] | 54,279 | 298.11 | 474.94 | 1,727.2 | 77 [49-99] |
+| 1 | paged | 164 [142-164] | 349 [304-381] | 7.75 | 11.37 | 34.4 | 170 [163-186] |
+| 2 | default | 227 [216-229] | 558 [557-651] | 21.26 | 34.10 | 70.8 | 310 [299-320] |
+| 2 | cuDNN | 28,955 [22,237-43,152] | 45,247 | 189.55 | 393.51 | 1,750.9 | 110 [86-121] |
+| 2 | paged | 197 [168-199] | 411 [400-541] | 10.14 | 18.40 | 36.9 | 325 [315-351] |
+| 4 | default | 961 [471-1,063] | 2,982 [2,203-3,193] | 45.32 | 63.39 | 84.9 | 416 [409-423] |
+| 4 | cuDNN | 25,012 [9,017-28,058] | 47,793 | 203.58 | 383.61 | 1,723.3 | 123 [113-129] |
+| 4 | paged | 345 [315-352] | 958 [797-988] | 18.29 | 34.86 | 62.6 | 588 [559-599] |
+| 8 | default | 2,488 [1,868-2,983] | 7,753 [7,132-8,166] | 52.07 | 60.74 | 84.5 | 439 [427-441] |
+| 8 | cuDNN | 2,106 [1,367-2,480] | 5,844 [5,520-6,026] | 41.25 | 50.14 | 77.7 | 551 [540-557] |
+| 8 | paged | 1,636 [888-1,896] | 3,828 [3,507-4,311] | 30.38 | 41.60 | 64.6 | 686 [665-698] |
+
+\* Per-request p99s over 48 requests are near the maximum: with this percentile rule,
+the p99 is the slowest request. ITL p99 is over every token gap, so it is not affected.
+
+- **Paged is fastest at every rate.** Its median decode step on the GPU was 6.4-9.4 ms,
+  against 9.3-24.7 ms for the default. At rate 4 its TPOT is 2.5x lower and it produces
+  41% more tokens per second. The median prefill step is the same for both (about 26-27 ms),
+  since prefill runs on SDPA in both.
+- **Rate 8 saturates all three.** The waiting queue reached 16-27 requests, the decode
+  batch hit the 32-request limit, the queue took 5-12 s to drain after the last
+  arrival, and TTFT for the last third of requests was 3-6x that of the first third. The
+  default backend was already queueing at rate 4 (up to 11 waiting, late-request TTFT
+  1.4-2.0 s); paged at rate 4 drained within about 2.5 s.
+- **No preemptions** in any run.
+- **Three graphs were recorded during timing** (default and paged once each at rate 1,
+  cuDNN once at rate 4), about 70-80 ms each for default and paged. The cause is the
+  tiny-chunk caveat below: a 1-token prefill chunk at context 1 runs through the
+  decode-graph path, and this benchmark recorded graphs only for contexts from 1,500
+  tokens. The server's warm-up (on `deploy/observe`) records every context bucket from 1.
+
+### Caveat: cuDNN builds a plan per prefill shape
+
+cuDNN's numbers at rates 1-4 are prefill stalls, not decode. Its decode steps were normal
+(11-15 ms median), but 56-177 prefill steps per run took about 830 ms each, nearly all of
+them odd-sized chunks. At rate 8 there were none: rate 8 replays the same prompts as the
+earlier rates of its trial, so every shape had been seen. That fits cuDNN building and
+caching an execution plan for each new (query length, KV length) shape. Real traffic
+rarely repeats shapes, so this would hit a cuDNN deployment all the time; warm-up cannot
+cover every prompt length. cuDNN stays an experimental flag, off by default.
+
+### Caveat: leftover prefill budget makes tiny chunks
+
+The scheduler gives prefill 512 tokens between two decode steps. When one prompt's last
+chunk uses part of that budget, the next prompt's first chunk gets the remainder, which
+can be a single token. Chunks under 64 tokens were 4% of the default backend's prefill
+steps here (113 of 2,930), about 3.1 s of GPU time over all its runs, each paying a
+full 24-layer forward pass. They also make extra prefill shapes, which feeds the cuDNN
+caveat. Rounding the remainder up, or skipping it, is a possible scheduler change; it
+has not been made.
+
 ## What a custom paged-attention kernel could still save
 
 From the 2026-12-26 profiles. The floor is reading K and V once at the L4's rated
@@ -365,9 +440,9 @@ Run 3: NVIDIA L4, torch 2.16.0+cu132, cuDNN 92801, nvcc 13.2 (V13.2.86), built w
 
 ## GCP spend
 
-16 runs, 212.7 VM-minutes in total by the Compute audit log, about $3.14 at $0.887/h
+17 runs, 247.6 VM-minutes in total by the Compute audit log, about $3.66 at $0.887/h
 (L4 $0.691/h, 4 vCPU, 16 GB RAM, 100 GB disk, asia-southeast1 list prices). The two
 cuDNN diagnosis runs took 6.5 and 6.7 minutes and the final cuDNN suite run 9.7. The
 three kernel correctness runs took 11.2, 7.0 and 12.9 (about $0.46), and the paged
 benchmark run 21.0 ($0.31). Kernel v2: the run that did not compile took 11.3
-($0.17), the full run 19.0 ($0.28).
+($0.17), the full run 19.0 ($0.28). The long-context serving run took 34.9 ($0.52).
