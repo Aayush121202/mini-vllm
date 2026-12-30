@@ -19,7 +19,12 @@ import torch
 import torch.nn.functional as F
 
 from mini_vllm.cache import PagedKVCache, build_attn_metadata
-from mini_vllm.paged_attention import paged_attention_decode, paged_attention_reference
+from mini_vllm.paged_attention import (
+    PARTITION_SIZE,
+    load_extension,
+    paged_attention_decode,
+    paged_attention_reference,
+)
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernel needs CUDA")
 
@@ -266,3 +271,114 @@ def test_kernel_rejects_bad_inputs(bad, match):
         cl = cl[:1].contiguous()
     with pytest.raises(RuntimeError, match=match):
         paged_attention_decode(q, k, v, bt, cl, c.scale)
+
+
+# ------------------------------------------------------------------- partitions
+# The kernel splits each context into PARTITION_SIZE-token partitions when the table is
+# wider than one, and merges their softmax states. These cases sit on the boundaries.
+P = PARTITION_SIZE
+
+
+@cuda
+def test_kernel_partition_size_matches_python():
+    assert load_extension().PARTITION_SIZE == P
+
+
+@cuda
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(14, 2, 64), (8, 1, 64), (16, 2, 128)])
+def test_kernel_at_partition_boundaries(dtype, shape):
+    """One token either side of one, two and three partitions, in one batch with a
+    single-token sequence whose later partitions do no work."""
+    h, hkv, d = shape
+    lens = [1, P - 1, P, P + 1, 2 * P - 1, 2 * P, 2 * P + 1, 3 * P + 5]
+    c = make_case(lens, num_heads=h, num_kv_heads=hkv, head_dim=d, dtype=dtype,
+                  device="cuda", seed=3)
+    got = run(paged_attention_decode, c)
+    assert torch.isfinite(got).all(), "read a slot outside the context"
+    torch.testing.assert_close(got.float(), run(paged_attention_reference, c).float(),
+                               rtol=TOL[dtype], atol=TOL[dtype])
+
+
+@cuda
+@pytest.mark.parametrize("n, pad_extra", [(P, 0), (P + 1, 0), (P - 16, 2), (P, 1)])
+def test_kernel_table_width_at_one_partition(n, pad_extra):
+    """The table's width picks one pass or split-and-merge: exactly one partition wide,
+    one block over, and contexts that fill or miss the first partition of a two-wide
+    table."""
+    c = make_case([n], dtype=torch.float16, device="cuda", pad_extra=pad_extra, seed=4)
+    got = run(paged_attention_decode, c)
+    assert torch.isfinite(got).all()
+    torch.testing.assert_close(got, run(paged_attention_reference, c),
+                               rtol=TOL[torch.float16], atol=TOL[torch.float16])
+
+
+@cuda
+def test_kernel_wide_table_short_contexts():
+    """A table many partitions wide (as in a padded graph bucket) holding short and empty
+    contexts: only their first partition runs, and the merge must use only that."""
+    c = make_case([3, 17, 40], dtype=torch.float16, device="cuda", pad_extra=60, seed=5)
+    assert c.block_tables.shape[1] * 16 > 3 * P
+    c.context_lens[1] = 0
+    got = run(paged_attention_decode, c)
+    assert torch.equal(got[1], torch.zeros_like(got[1]))
+    torch.testing.assert_close(got, run(paged_attention_reference, c),
+                               rtol=TOL[torch.float16], atol=TOL[torch.float16])
+
+
+@cuda
+@pytest.mark.parametrize("block_size", [24, 48])
+def test_kernel_blocks_straddling_partitions(block_size):
+    """Block sizes that do not divide the partition, so one cache block feeds two
+    partitions."""
+    lens = [P - 1, P + 1, 2 * P + 7, 700]
+    c = make_case(lens, block_size=block_size, dtype=torch.float16, device="cuda", seed=6)
+    got = run(paged_attention_decode, c)
+    assert torch.isfinite(got).all()
+    torch.testing.assert_close(got, run(paged_attention_reference, c),
+                               rtol=TOL[torch.float16], atol=TOL[torch.float16])
+
+
+@cuda
+def test_kernel_merge_handles_a_dominant_partition():
+    """Scores far larger in one partition than the rest: the merge's rescaling by
+    exp(partition max - overall max) must not overflow or lose the other partitions."""
+    c = make_case([3 * P], dtype=torch.float32, device="cuda", poison=0.0, seed=7)
+    k = c.k_dense[0].clone()
+    k[P + 10] = c.q[0, ::7] * 40.0  # one token in the second partition matches q strongly
+    blocks = c.block_tables[0, : 3 * P // 16].long()
+    c.k_cache[blocks] = k.reshape(-1, 16, 2, 64)
+    got = run(paged_attention_decode, c)
+    assert torch.isfinite(got).all()
+    torch.testing.assert_close(got, run(paged_attention_reference, c),
+                               rtol=TOL[torch.float32], atol=TOL[torch.float32])
+
+
+@cuda
+def test_kernel_replays_across_partition_counts():
+    """One captured graph, a fixed table width of several partitions, and lengths that
+    move between one, two and four partitions between replays."""
+    c = make_case([4 * P, 4 * P], dtype=torch.float16, device="cuda", seed=8)
+    run(paged_attention_decode, c)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run(paged_attention_decode, c)
+    for lens in ([4 * P, 1], [P + 1, P], [2 * P, 3 * P - 1]):
+        c.context_lens.copy_(torch.tensor(lens, dtype=torch.int32))
+        graph.replay()
+        torch.testing.assert_close(out, run(paged_attention_reference, c),
+                                   rtol=TOL[torch.float16], atol=TOL[torch.float16])
+
+
+@cuda
+def test_kernel_rejects_misaligned_caches():
+    """The kernel loads 16 bytes at a time; a cache view offset by one element is
+    refused rather than read misaligned."""
+    c = make_case([5, 9], dtype=torch.float16, device="cuda")
+    flat = torch.empty(c.k_cache.numel() + 1, dtype=torch.float16, device="cuda")
+    k = flat[1:].view(c.k_cache.shape)
+    k.copy_(c.k_cache)
+    assert k.is_contiguous()
+    with pytest.raises(RuntimeError, match="16-byte boundary"):
+        paged_attention_decode(c.q, k, c.v_cache, c.block_tables, c.context_lens, c.scale)

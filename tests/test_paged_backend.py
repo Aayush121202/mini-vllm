@@ -254,3 +254,22 @@ def test_real_model_paged_logit_error_is_no_worse_than_default(model_path, fp32_
            for b in ("default", "paged")}
     assert err["default"] > 0
     assert err["paged"] <= MAX_ERROR_RATIO * err["default"], err
+
+
+_kspec = importlib.util.spec_from_file_location(
+    "paged_kernel", Path(__file__).resolve().parent.parent / "bench/paged_kernel.py")
+pk = importlib.util.module_from_spec(_kspec)
+_kspec.loader.exec_module(pk)
+
+
+@cuda
+@pytest.mark.parametrize("context", [100, 700])
+def test_kernel_benchmark_compares_like_with_like(context):
+    """bench/paged_kernel.py's three workloads give the same attention output, and its
+    timer returns a positive time."""
+    with torch.inference_mode():
+        q, k, v, tables, lens, mask = pk.build(3, context, torch.float16)
+        dense = pk.gather_sdpa(q, k, v, tables, mask, None).squeeze(2)
+        paged = model_mod.paged_attention_decode(q, k, v, tables, lens, 64**-0.5)
+        torch.testing.assert_close(paged, dense, rtol=TOL["float16"], atol=TOL["float16"])
+        assert pk.time_graph(lambda: pk.gather_sdpa(q, k, v, tables, mask, None), 2, 2) > 0

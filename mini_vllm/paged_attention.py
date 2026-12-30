@@ -18,6 +18,11 @@ from pathlib import Path
 
 import torch
 
+# Context tokens per thread block in the kernel; must match kPartition in the .cu file
+# (a CUDA test checks). Tables wider than this split each context into partitions whose
+# results a second kernel merges.
+PARTITION_SIZE = 256
+
 _EXTENSION = None
 _SOURCE = Path(__file__).resolve().parent / "csrc" / "paged_attention.cu"
 
