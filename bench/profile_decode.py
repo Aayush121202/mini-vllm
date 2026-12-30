@@ -109,6 +109,8 @@ def instrumented(engine: LLMEngine, wrap=_labelled, extra=()):
         wrap_attr(cache, "gather", "kv_gather")
         wrap_attr(cache, "write", "kv_write")
         wrap_attr(model_mod, "repeat_kv", "gqa_expand")
+        # The paged backend's decode attention, counted as attention like SDPA.
+        wrap_attr(model_mod, "paged_attention_decode", "sdpa")
         wrap_attr(model_mod, "apply_rotary", "rope")
         wrap_attr(engine_mod, "build_attn_metadata", "attn_metadata")
         wrap_attr(engine.scheduler, "schedule", "scheduler")
@@ -453,7 +455,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None, help="directory for results.json and traces")
     parser.add_argument("--cuda-graphs", action="store_true", help="replay decodes as graphs")
-    parser.add_argument("--attention-backend", choices=["default", "cudnn"], default="default")
+    parser.add_argument("--attention-backend", choices=["default", "cudnn", "paged"], default="default")
     args = parser.parse_args()
 
     out = Path(args.out) if args.out else None

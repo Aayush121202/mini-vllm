@@ -13,7 +13,7 @@ arguments. That rule is what let this file be rewritten without touching model.p
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -31,6 +31,23 @@ class AttnMetadata:
     positions: torch.Tensor  # (N, num_new_tokens) int64, absolute position of each token
     attn_mask: torch.Tensor  # (N, 1, num_new_tokens, max_blocks * block_size) bool
     num_new_tokens: int
+    _decode_tables: tuple[torch.Tensor, torch.Tensor] | None = field(default=None, repr=False)
+
+    def decode_tables(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """int32 block tables and context lengths for the paged decode kernel.
+
+        Built on first use and shared by every layer of the step, so the default backend
+        never pays for them. Device ops only: a CUDA graph capture records them too.
+        A decode row at position p attends over p + 1 tokens, the new one included.
+        """
+        if self._decode_tables is None:
+            if self.num_new_tokens != 1:
+                raise ValueError("decode_tables is for decode steps (one new token per row)")
+            self._decode_tables = (
+                self.block_tables.to(torch.int32),
+                (self.positions[:, 0] + 1).to(torch.int32),
+            )
+        return self._decode_tables
 
 
 class BlockAllocator:

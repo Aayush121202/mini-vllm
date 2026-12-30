@@ -96,11 +96,10 @@ _spec = importlib.util.spec_from_file_location(
 cb = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cb)
 
-# Relaxed from exact greedy equality, which cuDNN failed only at near ties: fp32 put the
-# two candidates 0.0012 and 0.009 apart while every backend's error on that gap, the
-# default's included, reached 0.043 (fp16) and 0.25 (bf16) on the L4. See NOTES.md.
-# The default backend keeps its exact-match tests.
-TIE = {"float16": 0.0625, "bfloat16": 0.25}
+# Relaxed from exact greedy equality, which cuDNN failed only at near ties; TIE and the
+# check live in bench/compare_backends.py, with the measurements behind them. The
+# default backend keeps its exact-match tests.
+TIE = cb.TIE
 MAX_ERROR_RATIO = 1.2
 
 
@@ -115,18 +114,7 @@ def test_real_model_cudnn_matches_default_up_to_a_near_tie(model_path, dtype, gr
     and are not compared."""
     _, tok_d, log_d = cb.run_greedy(str(model_path), dtype, graphs, "default")
     _, tok_c, log_c = cb.run_greedy(str(model_path), dtype, graphs, "cudnn")
-    assert tok_d.keys() == tok_c.keys()
-    for rid in tok_d:
-        t = cb.first_difference(tok_d[rid], tok_c[rid])
-        if t is None:
-            continue
-        assert t < min(len(tok_d[rid]), len(tok_c[rid])), f"{rid}: lengths differ"
-        a, b = tok_d[rid][t], tok_c[rid][t]
-        for name, row in (("default", log_d[rid][t]), ("cudnn", log_c[rid][t])):
-            top = set(row.topk(2).indices.tolist())
-            assert {a, b} <= top, f"{rid} step {t}: {name}'s top two {top} miss {a}/{b}"
-            gap = abs(float(row[a] - row[b]))
-            assert gap <= TIE[dtype], f"{rid} step {t}: {name} gap {gap} > {TIE[dtype]}"
+    cb.assert_same_up_to_near_tie(tok_d, log_d, tok_c, log_c, TIE[dtype], ("default", "cudnn"))
 
 
 @pytest.fixture(scope="module")
