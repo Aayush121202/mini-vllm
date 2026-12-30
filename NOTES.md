@@ -390,8 +390,8 @@ chunk uses part of that budget, the next prompt's first chunk gets the remainder
 can be a single token. Chunks under 64 tokens were 4% of the default backend's prefill
 steps here (113 of 2,930), about 3.1 s of GPU time over all its runs, each paying a
 full 24-layer forward pass. They also make extra prefill shapes, which feeds the cuDNN
-caveat. Rounding the remainder up, or skipping it, is a possible scheduler change; it
-has not been made.
+caveat. (The 113 counts every chunk under 64 tokens, prompts' last pieces included.)
+Fixed by a minimum chunk size, measured below (`4ef908e`).
 
 ## 2026-12-30: the compose stack on the L4, capacity under an SLO (`821fb3a`)
 
@@ -474,6 +474,65 @@ third-slowest request.
 Raw results, Prometheus series for all 12 panels and the Grafana PNGs per sweep are in
 `~/mini-vllm-results/l4-compose/` (not in the repo).
 
+## 2026-12-30: minimum prefill chunk, main against the fix (`4ef908e`)
+
+The fix: if the budget left before the next decode is under `min_prefill_chunk_tokens`
+(64, `--min-prefill-chunk-tokens`), a decode runs first. If nothing can decode, the
+budget resets and a full chunk runs, so a lone long prompt is never held up. A prompt's
+last piece may still be shorter than 64. While anything can decode, the 512-token budget
+per step is still a hard cap.
+
+NVIDIA L4, float16, torch 2.16.0+cu132, nvcc 13.2. Main (`d3b8b51`) and the branch
+(`4ef908e`) ran on the same VM from two checkouts. Before the benchmark, the branch ran
+`pytest -q tests/test_min_prefill_chunk.py tests/test_chunked_prefill.py
+tests/test_scheduler.py tests/test_batching.py tests/test_engine.py
+tests/test_cuda_graphs.py tests/test_paged_backend.py tests/test_long_context_serving.py
+tests/test_metrics.py`: 100 passed. Each run:
+
+```bash
+cd <checkout> && PYTHONPATH=<checkout> python bench/long_context_serving.py --dtype float16 \
+  --backends default paged --trials 1 --seed S --out <dir>
+```
+
+That is the long-context workload above (48 requests, prompts of 1,500 to 3,000
+tokens, rates 1, 2, 4 and 8, prefix cache off). Seeds 0, 1 and 2 ran in alternating
+order: main then branch, branch then main, main then branch. Before each run a check
+recorded which `scheduler.py` that checkout imported and its commit, saved with that
+run's results.
+
+A chunk counts as a prompt's last piece when the next prefill step starts a new prompt:
+the scheduler finishes one prompt before admitting another, and no run had a preemption.
+
+| | prefill steps | chunks < 64 tokens, not a last piece | their GPU time | graph recordings during timing |
+|---|---:|---:|---:|---:|
+| main, default | 2,929 | 42 | 1,159 ms | 1 |
+| main, paged | 2,915 | 35 | 959 ms | 1 |
+| branch, default | 2,893 | 0 | 0 | 0 |
+| branch, paged | 2,884 | 0 | 0 | 0 |
+
+The sums are over 3 seeds × 4 rates. Main's two graph recordings were both at seed 1,
+rate 1: a 1-token first chunk at context 1 runs through the decode-graph path, and this
+benchmark records graphs only for contexts from 1,500 tokens. Prompts' last pieces
+under 64 tokens still occur on both versions (3 to 12 per run).
+
+**There was no measurable latency or throughput difference.** For each backend and rate,
+the medians over the three seeds of TTFT p50 and p99, TPOT p50, ITL p99 and throughput
+differ between main and the branch by less than the spread across seeds (0 of 40
+comparisons outside it). The branch's medians are lower in most rows, most visibly near
+saturation, but within the spread:
+
+| backend, rate | metric | main per seed | branch per seed | spread |
+|---|---|---|---|---:|
+| default, 8 | TTFT p50 | 2,543 / 2,938 / 1,847 ms | 2,284 / 2,863 / 1,796 ms | 1,091 ms |
+| paged, 8 | TTFT p50 | 1,699 / 1,909 / 774 ms | 1,516 / 1,745 / 841 ms | 1,134 ms |
+| paged, 4 | TTFT p99* | 943 / 866 / 903 ms | 818 / 743 / 899 ms | 156 ms |
+| default, 4 | throughput | 427 / 421 / 413 tok/s | 431 / 424 / 413 tok/s | 18 tok/s |
+
+\* Over 48 requests, near the maximum.
+
+That fits the size of the saving: about 1 s of GPU time per backend, over 12 runs
+that took 310 s in total (17-46 s each) on main's default backend.
+
 ## What a custom paged-attention kernel could still save
 
 From the 2026-12-26 profiles. The floor is reading K and V once at the L4's rated
@@ -521,9 +580,14 @@ Run 3: NVIDIA L4, torch 2.16.0+cu132, cuDNN 92801, nvcc 13.2 (V13.2.86), built w
 
 ## GCP spend
 
-18 runs, 307.6 VM-minutes in total by the Compute audit log, about $4.55 at $0.887/h
+20 runs, 360.9 VM-minutes in total by the Compute audit log, about $5.34 at $0.887/h
 (L4 $0.691/h, 4 vCPU, 16 GB RAM, 100 GB disk, asia-southeast1 list prices). The two
 cuDNN diagnosis runs took 6.5 and 6.7 minutes and the final cuDNN suite run 9.7. The
 three kernel correctness runs took 11.2, 7.0 and 12.9 (about $0.46), and the paged
 benchmark run 21.0 ($0.31). Kernel v2: the run that did not compile took 11.3
 ($0.17), the full run 19.0 ($0.28). The long-context serving run took 34.9 ($0.52), and the compose stack run 60.0 ($0.89).
+Minimum prefill chunk: the first attempt stopped itself at its import check after 13.6
+minutes ($0.20), before any test or benchmark. The check ran `python -c` from the
+branch's directory, which Python searches before `PYTHONPATH`, so both checkouts appeared
+to import the branch. The check was fixed to launch the way the benchmark does,
+reproduced on the Mac first, and the rerun took 39.7 ($0.59).
