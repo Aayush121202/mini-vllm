@@ -260,7 +260,7 @@ __global__ void __launch_bounds__(HEAD_DIM) paged_attention_merge_kernel(
   out[row * HEAD_DIM + d] = static_cast<scalar_t>(o / w_all);
 }
 
-template <int HEAD_DIM>
+template <typename scalar_t, int HEAD_DIM>
 void launch(torch::Tensor& out, const torch::Tensor& q, const torch::Tensor& k_cache,
             const torch::Tensor& v_cache, const torch::Tensor& block_tables,
             const torch::Tensor& context_lens, int group, float scale) {
@@ -282,9 +282,7 @@ void launch(torch::Tensor& out, const torch::Tensor& q, const torch::Tensor& k_c
     part_sum = torch::empty({batch, num_heads, num_partitions}, f32);
   }
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  AT_DISPATCH_FLOATING_TYPES_AND2(
-      at::ScalarType::Half, at::ScalarType::BFloat16, q.scalar_type(), "paged_attention_decode",
-      [&] {
+  {
         const dim3 grid(batch, num_kv_heads, num_partitions);
         paged_attention_partition_kernel<scalar_t, HEAD_DIM><<<grid, kThreads, 0, stream>>>(
             out.data_ptr<scalar_t>(), split ? part_out.data_ptr<float>() : nullptr,
@@ -302,7 +300,32 @@ void launch(torch::Tensor& out, const torch::Tensor& q, const torch::Tensor& k_c
                   context_lens.data_ptr<int>(), max_tokens, num_partitions);
           C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
-      });
+  }
+}
+
+// Exactly the instantiations the host accepts: float32, float16 and bfloat16 at head_dim
+// 64 and 128. Each lane loads 16 bytes, so a token takes head_dim * sizeof / 16 lanes,
+// which must divide a warp: 8 or 16 lanes for 2-byte types, 16 or 32 for float32. The
+// static_assert in the kernel rejects anything else (float64 at 128 would need 64).
+template <int HEAD_DIM>
+void launch_for_dtype(torch::Tensor& out, const torch::Tensor& q, const torch::Tensor& k_cache,
+                      const torch::Tensor& v_cache, const torch::Tensor& block_tables,
+                      const torch::Tensor& context_lens, int group, float scale) {
+  switch (q.scalar_type()) {
+    case at::kFloat:
+      launch<float, HEAD_DIM>(out, q, k_cache, v_cache, block_tables, context_lens, group, scale);
+      break;
+    case at::kHalf:
+      launch<at::Half, HEAD_DIM>(out, q, k_cache, v_cache, block_tables, context_lens, group,
+                                 scale);
+      break;
+    case at::kBFloat16:
+      launch<at::BFloat16, HEAD_DIM>(out, q, k_cache, v_cache, block_tables, context_lens,
+                                     group, scale);
+      break;
+    default:
+      TORCH_CHECK(false, "q must be float32, float16 or bfloat16, got ", q.scalar_type());
+  }
 }
 
 bool aligned16(const torch::Tensor& t) {
@@ -326,6 +349,9 @@ torch::Tensor paged_attention_decode(torch::Tensor q, torch::Tensor k_cache,
   TORCH_CHECK(q.scalar_type() == k_cache.scalar_type() &&
                   q.scalar_type() == v_cache.scalar_type(),
               "q, k_cache and v_cache must share a dtype");
+  TORCH_CHECK(q.scalar_type() == at::kFloat || q.scalar_type() == at::kHalf ||
+                  q.scalar_type() == at::kBFloat16,
+              "q must be float32, float16 or bfloat16, got ", q.scalar_type());
   TORCH_CHECK(q.stride(2) == 1, "q's head_dim must be contiguous");
   TORCH_CHECK(block_tables.dim() == 2 && block_tables.scalar_type() == at::kInt &&
                   block_tables.is_contiguous(),
@@ -347,9 +373,9 @@ torch::Tensor paged_attention_decode(torch::Tensor q, torch::Tensor k_cache,
   if (batch == 0) return out;
   const float s = static_cast<float>(scale);
   if (head_dim == 64) {
-    launch<64>(out, q, k_cache, v_cache, block_tables, context_lens, group, s);
+    launch_for_dtype<64>(out, q, k_cache, v_cache, block_tables, context_lens, group, s);
   } else if (head_dim == 128) {
-    launch<128>(out, q, k_cache, v_cache, block_tables, context_lens, group, s);
+    launch_for_dtype<128>(out, q, k_cache, v_cache, block_tables, context_lens, group, s);
   } else {
     TORCH_CHECK(false, "head_dim must be 64 or 128, got ", head_dim);
   }

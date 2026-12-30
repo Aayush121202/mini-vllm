@@ -382,3 +382,12 @@ def test_kernel_rejects_misaligned_caches():
     assert k.is_contiguous()
     with pytest.raises(RuntimeError, match="16-byte boundary"):
         paged_attention_decode(c.q, k, c.v_cache, c.block_tables, c.context_lens, c.scale)
+
+
+@cuda
+def test_kernel_rejects_float64():
+    """The kernel is built for float32, float16 and bfloat16 only; float64 is refused on
+    the host with a clear message rather than reaching a kernel never instantiated."""
+    c = make_case([5, 9], dtype=torch.float64, device="cuda")
+    with pytest.raises(RuntimeError, match="float32, float16 or bfloat16"):
+        run(paged_attention_decode, c)
