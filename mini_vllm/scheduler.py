@@ -40,6 +40,7 @@ class Scheduler:
         max_consecutive_prefills: int = 4,
         max_seq_len: int | None = None,
         prefill_chunk_tokens: int | None = 512,
+        min_prefill_chunk_tokens: int = 64,
     ) -> None:
         self.cache = cache
         self.block_size = cache.block_size
@@ -54,6 +55,14 @@ class Scheduler:
         # Token budget for prefill between two decode steps. None disables chunking.
         self.prefill_chunk_tokens = prefill_chunk_tokens
         self._prefilled_tokens = 0
+        if min_prefill_chunk_tokens < 1:
+            raise ValueError("min_prefill_chunk_tokens must be >= 1")
+        # Smallest chunk worth a forward pass. A chunk pays for a full pass over the
+        # weights whatever its length, so a few-token chunk cut from the budget's leftover
+        # costs nearly a full step for almost no work. Below this the scheduler decodes
+        # first (or, with nothing to decode, starts a fresh budget). A prompt's final
+        # remainder may still be shorter: there is nothing left to wait for.
+        self.min_prefill_chunk_tokens = min_prefill_chunk_tokens
         # The admitted request whose prompt is only partly in the cache, if any.
         self._prefilling: Request | None = None
         # Longest KV sequence one request can ever hold, even with the pool to itself.
@@ -131,7 +140,7 @@ class Scheduler:
             and bool(self._decodable())
             and (
                 self._consecutive_prefills >= self.max_consecutive_prefills
-                or (budget is not None and self._prefilled_tokens >= budget)
+                or (budget is not None and self._budget_left() < self._min_chunk())
             )
         )
         if not owes_decode:
@@ -156,13 +165,23 @@ class Scheduler:
     def _decodable(self) -> list[Request]:
         return [r for r in self.running if r is not self._prefilling]
 
+    def _budget_left(self) -> int:
+        return self.prefill_chunk_tokens - self._prefilled_tokens
+
+    def _min_chunk(self) -> int:
+        # A budget smaller than the minimum is the whole budget.
+        return min(self.min_prefill_chunk_tokens, self.prefill_chunk_tokens)
+
     def _prefill_step(self, request: Request) -> SchedulerOutput:
         remaining = request.num_uncomputed_tokens
         chunk = remaining
-        budget = self.prefill_chunk_tokens
-        if budget is not None:
-            left = budget - self._prefilled_tokens
-            chunk = min(remaining, left if left > 0 else budget)
+        if self.prefill_chunk_tokens is not None:
+            if self._budget_left() < self._min_chunk():
+                # Reached only when no decode is owed, i.e. nothing can decode (or
+                # static batching): a decode would not reset the budget, so reset it
+                # here rather than run a tiny chunk.
+                self._prefilled_tokens = 0
+            chunk = min(remaining, self._budget_left())
         self._consecutive_prefills += 1
         self._prefilled_tokens += chunk
         self._prefilling = request if chunk < remaining else None

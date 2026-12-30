@@ -150,6 +150,7 @@ class LLMEngine:
         static_batching: bool = False,
         enable_prefix_cache: bool = True,
         prefill_chunk_tokens: int | None = 512,
+        min_prefill_chunk_tokens: int = 64,
         cuda_graphs: bool = False,
         attention_backend: str = "default",
     ) -> None:
@@ -167,6 +168,7 @@ class LLMEngine:
             enable_prefix_cache=enable_prefix_cache,
             max_seq_len=self.config.max_position_embeddings,
             prefill_chunk_tokens=prefill_chunk_tokens,
+            min_prefill_chunk_tokens=min_prefill_chunk_tokens,
         )
         self.sampler = Sampler()
         self._generators: dict[str, torch.Generator] = {}
