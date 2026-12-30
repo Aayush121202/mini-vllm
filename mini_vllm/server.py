@@ -294,8 +294,9 @@ def main() -> None:
         help="prompt tokens to prefill between decode steps (0 disables chunking)",
     )
     parser.add_argument(
-        "--attention-backend", choices=["default", "cudnn"], default="default",
-        help="SDPA kernel for attention; cudnn is experimental (CUDA only)",
+        "--attention-backend", choices=["default", "cudnn", "paged"], default="default",
+        help="attention kernel: cudnn uses cuDNN SDPA, paged our paged decode kernel "
+        "(both experimental, CUDA only)",
     )
     parser.add_argument(
         "--cuda-graphs", action="store_true",

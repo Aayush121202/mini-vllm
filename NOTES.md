@@ -198,8 +198,29 @@ FlashAttention-2 is not a drop-in: its paged KV cache needs a page size that is 
 multiple of 256 (ours is 16), and its latest release (v2.8.3.post2) ships wheels only
 for CUDA 12 with torch 2.4 to 2.8.
 
+## 2026-12-29: paged decode kernel, correctness on the L4 (`3b89910`)
+
+Three runs, each a self-deleting VM with a maximum run time. Only the third ran tests.
+
+1. The image (`common-cu129-ubuntu-2404-nvidia-580`) has no g++: the kernel failed to
+   build (`cannot execute 'cc1plus'`). torch 2.16 has no CUDA 12 wheel, so the run used
+   torch 2.13.0+cu129, under which 6 existing GPU tests failed that pass on 2.16+cu132.
+2. g++ installed, but adding NVIDIA's apt repo hit the dpkg lock held by the image's
+   boot-time apt job, and the tiny test extension then failed on a missing `Python.h`.
+   No tests ran.
+3. Waiting for the lock and adding `python3-dev` fixed both. Installed g++ 13.3,
+   `python3-dev` and CUDA 13.2's `cuda-nvcc` with the headers torch's CUDA headers
+   include (cudart, cccl, cuBLAS, cuSPARSE, cuSOLVER, cuRAND, nvrtc, nvtx); no driver
+   package. A tiny extension built and ran first.
+
+Run 3: NVIDIA L4, torch 2.16.0+cu132, cuDNN 92801, nvcc 13.2 (V13.2.86), built with
+`-O3 -lineinfo -gencode=arch=compute_89,code=sm_89`, no warnings.
+`pytest -q -rs tests/test_paged_attention.py`: 92 passed. `pytest -q -rs`: 236 passed,
+0 failed, 0 skipped. No tolerance was changed. The kernel is not yet timed.
+
 ## GCP spend
 
-10 runs, 130.3 VM-minutes in total by the Compute audit log, about $1.93 at $0.887/h
+13 runs, 161.4 VM-minutes in total by the Compute audit log, about $2.39 at $0.887/h
 (L4 $0.691/h, 4 vCPU, 16 GB RAM, 100 GB disk, asia-southeast1 list prices). The two
-cuDNN diagnosis runs took 6.5 and 6.7 minutes and the final cuDNN suite run 9.7.
+cuDNN diagnosis runs took 6.5 and 6.7 minutes and the final cuDNN suite run 9.7. The three kernel correctness runs took 11.2, 7.0 and 12.9 (about
+$0.46).

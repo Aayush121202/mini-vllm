@@ -20,6 +20,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from mini_vllm.cache import AttnMetadata
 from mini_vllm.config import ModelConfig
+from mini_vllm.paged_attention import load_extension, paged_attention_decode
 
 SUPPORTED_ARCHITECTURES = ("Qwen2ForCausalLM",)
 
@@ -129,6 +130,9 @@ class Attention(nn.Module):
         # None: let PyTorch pick the SDPA kernel. Otherwise only these may run; see
         # set_attention_backend.
         self.sdpa_backends: list[SDPBackend] | None = None
+        # True: decode steps read K/V in place with the paged kernel instead of gathering
+        # it for SDPA. Prefill is unaffected. See set_attention_backend.
+        self.paged_decode = False
 
         self.q_proj = nn.Linear(
             config.hidden_size, self.num_heads * self.head_dim, bias=config.attention_bias
@@ -157,6 +161,17 @@ class Attention(nn.Module):
         # cached simply finds more context waiting for it.
         flat = (-1, self.num_kv_heads, self.head_dim)
         kv_cache.write(self.layer_idx, k.reshape(flat), v.reshape(flat), md.slot_mapping)
+
+        if self.paged_decode and seq == 1:
+            # One query per sequence: the kernel walks each block table in place, so the
+            # dense copy below never happens. Same write, same cache, same result.
+            tables, lens = md.decode_tables()
+            out = paged_attention_decode(
+                q[:, 0], kv_cache.k_cache[self.layer_idx], kv_cache.v_cache[self.layer_idx],
+                tables, lens, self.scaling,
+            )
+            return self.o_proj(out.reshape(n, 1, self.num_heads * self.head_dim))
+
         k_all, v_all = kv_cache.gather(self.layer_idx, md.block_tables)
 
         # sdpa wants (N, heads, seq, head_dim). enable_gqa lets it share each KV head
@@ -253,7 +268,12 @@ class Qwen2ForCausalLM(nn.Module):
         return self.lm_head(hidden)
 
 
-ATTENTION_BACKENDS = {"default": None, "cudnn": [SDPBackend.CUDNN_ATTENTION]}
+# Name -> (SDPA kernels allowed, decode through the paged kernel).
+ATTENTION_BACKENDS = {
+    "default": (None, False),
+    "cudnn": ([SDPBackend.CUDNN_ATTENTION], False),
+    "paged": (None, True),
+}
 
 
 def set_attention_backend(model: nn.Module, name: str) -> None:
@@ -262,13 +282,20 @@ def set_attention_backend(model: nn.Module, name: str) -> None:
     "default" leaves the choice to PyTorch, which on CUDA with our boolean mask picks the
     memory-efficient kernel. "cudnn" allows only cuDNN's: an experiment, off by default,
     and strict, so a shape cuDNN refuses raises instead of quietly running another
-    kernel. CUDA only.
+    kernel. "paged" runs decode steps through our CUDA kernel, which reads K/V through
+    the block table without gathering it (mini_vllm/paged_attention.py); prefill stays on
+    the default SDPA path. It compiles the kernel here, so a missing toolchain fails at
+    startup rather than on the first request. Experimental, CUDA only.
     """
     if name not in ATTENTION_BACKENDS:
         raise ValueError(f"attention backend must be one of {list(ATTENTION_BACKENDS)}")
+    backends, paged = ATTENTION_BACKENDS[name]
+    if paged:
+        load_extension()
     for module in model.modules():
         if isinstance(module, Attention):
-            module.sdpa_backends = ATTENTION_BACKENDS[name]
+            module.sdpa_backends = backends
+            module.paged_decode = paged
 
 
 # --------------------------------------------------------------------------- loading

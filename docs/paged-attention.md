@@ -69,12 +69,28 @@ Cases cover scattered tables, GQA ratios 1, 4, 7 and 8, partly filled last block
 sizes 8, 16 and 32, strided queries, zero-length contexts, CUDA-graph replay with new
 tables, and bad inputs.
 
+## In the engine
+
+`--attention-backend paged` (or `attention_backend="paged"`) sets `paged_decode` on
+every attention layer. A decode step (one new token per row) still writes its K/V
+with `kv_cache.write`, then calls the kernel on the pool in place instead of
+`kv_cache.gather` and SDPA. Prefill, chunked or not, keeps the SDPA path. The int32
+tables and context lengths (`position + 1`) are built once per step by
+`AttnMetadata.decode_tables`, on first use, so the default backend never pays for
+them and a CUDA-graph capture records them with the rest of the step. The extension
+compiles when the backend is selected, so a missing toolchain fails at startup.
+
+`tests/test_paged_backend.py` checks the wiring everywhere by standing the reference
+in for the kernel: same logits as the default path, and no gather in decode steps.
+On CUDA it compares the paged and default backends on random GQA models (14:2 and
+7:1, eager and graphs), and on the real model compares greedy tokens up to a near
+tie (the cuDNN backend's check), under preemption and prefix-cache hits too, plus a
+teacher-forced logit error at most 1.2x the default backend's.
+
 ## Not yet
 
 - **Context splitting.** At batch 1 the grid is only 2 blocks (one per KV head) on the
   L4's 58 SMs. Splitting long contexts across blocks and merging the partial softmax
   states (flash-decoding) is the expected first optimisation, to be decided by
   measurement.
-- **Engine integration** behind a flag, keeping the PyTorch path for CPU, MPS and
-  comparisons.
 - **Prefill** (`start > 0`, many query tokens).

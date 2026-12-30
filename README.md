@@ -198,8 +198,8 @@ while engine.has_unfinished_requests():
 ## Tests
 
 ```bash
-pytest -m 'not slow'  # 103 fast tests: allocator, scheduler, sampler, model, graphs, server
-pytest -m slow    # 41 more against real weights (~1GB download on first run)
+pytest -m 'not slow'  # 210 fast tests: allocator, scheduler, sampler, model, graphs, kernel, server
+pytest -m slow    # 53 more against real weights (~1GB download on first run)
 ```
 
 The T4 results in this README predate the latest scheduler changes. The most important ones:
@@ -222,7 +222,7 @@ The cuDNN backend's greedy test is relaxed; the default backend's exact-match te
 
 Not implemented yet:
 
-- **Fused paged-attention kernel.** At long context the block gather and attention are now the largest part of a decode step. On the L4 in float16, a kernel reading K/V in place at full bandwidth could save at most 0.5 to 1.2 ms (8 to 15%) of a graph step at 128 tokens, and up to 11.8 ms (44%) at batch 32, 2048 tokens; [NOTES.md](NOTES.md) has the table. FlashAttention-2 is not a drop-in: its paged cache needs pages of a multiple of 256 tokens (ours are 16), and its wheels stop at torch 2.8. Not started.
+- **Fused paged-attention kernel: decode only, not benchmarked yet.** At long context the block gather and attention are the largest part of a decode step. On the L4 in float16, a kernel reading K/V in place at full bandwidth could save at most 0.5 to 1.2 ms (8 to 15%) of a graph step at 128 tokens, and up to 11.8 ms (44%) at batch 32, 2048 tokens; [NOTES.md](NOTES.md) has the table. A CUDA C++ decode kernel is behind `--attention-backend paged` (CUDA only, off by default; prefill stays on SDPA), and its kernel tests and the full suite passed on the L4 at `3b89910`, before it was wired in; see [docs/paged-attention.md](docs/paged-attention.md). FlashAttention-2 is not a drop-in: its paged cache needs pages of a multiple of 256 tokens (ours are 16), and its wheels stop at torch 2.8.
 - **Tensor parallelism.** Single-GPU only. Planned.
 - **Batched prefill, swap-to-CPU, speculative decoding, quantisation.** Preempted requests are recomputed rather than swapped.
 

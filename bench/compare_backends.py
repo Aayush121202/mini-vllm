@@ -27,7 +27,7 @@ from torch.nn.attention import SDPBackend
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mini_vllm.engine import LLMEngine
-from mini_vllm.model import Attention
+from mini_vllm.model import ATTENTION_BACKENDS, Attention, set_attention_backend
 from mini_vllm.request import SamplingParams
 
 # The workload of test_real_model_cudnn_gives_the_same_greedy_tokens.
@@ -35,21 +35,34 @@ PROMPTS = ["The capital of France is", "Explain paged attention briefly.",
            "def fibonacci(n):", "List three prime numbers:"]
 MAX_TOKENS = [16 + 8 * i for i in range(len(PROMPTS))]
 BACKENDS = {"default": None, "cudnn": [SDPBackend.CUDNN_ATTENTION],
-            "math": [SDPBackend.MATH]}
+            "math": [SDPBackend.MATH], "paged": None}
 
 
-def set_backends(engine: LLMEngine, backends) -> None:
+def set_backends(engine: LLMEngine, name: str) -> None:
+    """The engine's own backends by name; "math" (fp32 reference only) by hand."""
+    if name in ATTENTION_BACKENDS:
+        set_attention_backend(engine.runner.model, name)
+        return
     for m in engine.runner.model.modules():
         if isinstance(m, Attention):
-            m.sdpa_backends = backends
+            m.sdpa_backends = BACKENDS[name]
 
 
-def run_greedy(model: str, dtype: str, graphs: bool, backend: str, device: str = "cuda"):
-    """Tokens and per-step logits (float32, CPU) for each request."""
-    engine = LLMEngine(model, device=device, dtype=dtype, num_blocks=256, cuda_graphs=graphs)
-    set_backends(engine, BACKENDS[backend])
-    prompts = {f"r{i}": engine.encode(p) for i, p in enumerate(PROMPTS)}
-    for (rid, ids), n in zip(prompts.items(), MAX_TOKENS):
+def run_greedy(model: str, dtype: str, graphs: bool, backend: str, device: str = "cuda",
+               *, prompts=PROMPTS, max_tokens=MAX_TOKENS, chat: bool = True,
+               engine_kwargs: dict | None = None, stats: dict | None = None):
+    """Tokens and per-step logits (float32, CPU) for each request.
+
+    engine_kwargs override the engine's settings (a small num_blocks forces preemption,
+    for instance); stats, if given, receives the scheduler's preemption and prefix-cache
+    counts so a test can check it exercised what it meant to.
+    """
+    kwargs = {"num_blocks": 256, **(engine_kwargs or {})}
+    engine = LLMEngine(model, device=device, dtype=dtype, cuda_graphs=graphs, **kwargs)
+    set_backends(engine, backend)
+    texts = prompts
+    prompts = {f"r{i}": engine.encode(p, chat=chat) for i, p in enumerate(texts)}
+    for (rid, ids), n in zip(prompts.items(), max_tokens):
         engine.add_request(rid, ids, SamplingParams(temperature=0.0, max_tokens=n))
 
     scheduled_ref = {}
@@ -73,6 +86,9 @@ def run_greedy(model: str, dtype: str, graphs: bool, backend: str, device: str =
     while engine.has_unfinished_requests():
         for o in engine.step():
             tokens[o.request_id].extend(o.new_token_ids)
+    if stats is not None:
+        stats["preemptions"] = engine.scheduler.num_preemptions
+        stats["cached_tokens"] = engine.scheduler.num_cached_tokens
     del engine
     if device == "cuda":
         torch.cuda.empty_cache()
@@ -82,7 +98,7 @@ def run_greedy(model: str, dtype: str, graphs: bool, backend: str, device: str =
 def fp32_reference(model: str, prompts, tokens, device: str = "cuda") -> dict[str, torch.Tensor]:
     """Teacher-forced fp32 logits, math backend: row t predicts generated token t."""
     engine = LLMEngine(model, device=device, dtype="float32", num_blocks=256)
-    set_backends(engine, BACKENDS["math"])
+    set_backends(engine, "math")
     runner, bs = engine.runner, engine.runner.cache.block_size
     out = {}
     for rid, prompt in prompts.items():
@@ -106,7 +122,7 @@ def teacher_forced(model: str, dtype: str, graphs: bool, backend: str, prompts, 
     same tokens, their logits are comparable at every step, even past a greedy split.
     """
     engine = LLMEngine(model, device=device, dtype=dtype, num_blocks=256, cuda_graphs=graphs)
-    set_backends(engine, BACKENDS[backend])
+    set_backends(engine, backend)
     runner, bs = engine.runner, engine.runner.cache.block_size
     tables, next_block = {}, 0
     for rid, prompt in prompts.items():
@@ -140,6 +156,35 @@ def first_difference(a: list[int], b: list[int]) -> int | None:
         if x != y:
             return t
     return None if len(a) == len(b) else min(len(a), len(b))
+
+
+# How far apart two backends may rank their picks where their greedy tokens first part.
+# Exact greedy equality failed for cuDNN only at near ties: fp32 put the two candidates
+# 0.0012 and 0.009 apart while every backend's error on that gap, the default's
+# included, reached 0.043 (fp16) and 0.25 (bf16) on the L4. See NOTES.md.
+TIE = {"float16": 0.0625, "bfloat16": 0.25}
+
+
+def assert_same_up_to_near_tie(tok_a, log_a, tok_b, log_b, tie: float, names=("a", "b")):
+    """Same greedy tokens, except that at the first token where a request's two runs
+    differ, both must rank the two picks as a near tie: each pick in each run's top two,
+    within ``tie`` of each other. Later tokens follow different prefixes and are not
+    compared. Returns how many requests split, for reporting."""
+    assert tok_a.keys() == tok_b.keys()
+    splits = 0
+    for rid in tok_a:
+        t = first_difference(tok_a[rid], tok_b[rid])
+        if t is None:
+            continue
+        assert t < min(len(tok_a[rid]), len(tok_b[rid])), f"{rid}: lengths differ"
+        splits += 1
+        a, b = tok_a[rid][t], tok_b[rid][t]
+        for name, row in ((names[0], log_a[rid][t]), (names[1], log_b[rid][t])):
+            top = set(row.topk(2).indices.tolist())
+            assert {a, b} <= top, f"{rid} step {t}: {name}'s top two {top} miss {a}/{b}"
+            gap = abs(float(row[a] - row[b]))
+            assert gap <= tie, f"{rid} step {t}: {name} gap {gap} > {tie}"
+    return splits
 
 
 def top2(row: torch.Tensor):

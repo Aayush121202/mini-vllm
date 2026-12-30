@@ -453,7 +453,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None, help="directory for results.json and traces")
     parser.add_argument("--cuda-graphs", action="store_true", help="replay decodes as graphs")
-    parser.add_argument("--attention-backend", choices=["default", "cudnn"], default="default")
+    parser.add_argument("--attention-backend", choices=["default", "cudnn", "paged"], default="default")
     args = parser.parse_args()
 
     out = Path(args.out) if args.out else None

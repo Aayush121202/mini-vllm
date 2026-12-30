@@ -419,7 +419,7 @@ def main() -> None:
         "--cuda-graphs", action="store_true", help="replay decode steps as CUDA graphs",
     )
     parser.add_argument(
-        "--attention-backend", choices=["default", "cudnn"], default="default",
+        "--attention-backend", choices=["default", "cudnn", "paged"], default="default",
         help="SDPA kernel for attention; cudnn is experimental (CUDA only)",
     )
     parser.add_argument("--rate", type=float, default=4.0, help="arrivals per second")
