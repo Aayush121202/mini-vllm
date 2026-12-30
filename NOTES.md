@@ -173,6 +173,61 @@ Teacher-forced max |logit − fp32| over all steps, the same with graphs on and 
 except math in bf16 (3.2016 off, 3.2721 on). The fp16 ratio is close to the 1.2 limit.
 The Mac (Apple M5) full suite passed too, with the 16 CUDA-only tests skipped.
 
+## 2026-12-29: paged decode backend benchmarked (`c6290f7`)
+
+NVIDIA L4, float16, torch 2.16.0+cu132, cuDNN 92801, nvcc 13.2, driver 580.196.07.
+
+```bash
+python -m pytest -q -rs                                   # 263 passed, 0 failed, 0 skipped
+python bench/profile_decode.py --dtype float16 [--cuda-graphs] --attention-backend B
+python bench/benchmark.py offline --num-requests 64 --max-tokens 64 --max-num-seqs 16 \
+    --dtype float16 --cuda-graphs --attention-backend B    # B = default, cudnn, paged
+```
+
+Step times are medians of 10 timed steps, in ms. "Kernel" is the paged kernel's GPU time
+per eager step (24 layers) from the profiler's op table, which counts per step: the
+default backend's attention kernel there was 9.30 ms against 9.51 ms from its own range.
+"n/a" means the kernel was not among the 8 ops kept. Peak extra memory is per eager step,
+in MiB, default / cuDNN / paged; with graphs it was identical for all three (1 to 28 MiB).
+
+| batch | context | graph, default | graph, cuDNN | graph, paged | eager, default | eager, cuDNN | eager, paged | kernel | peak extra |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 5.84 | 5.74 | 6.33 | 25.44 | 28.15 | 21.67 | n/a | 8 / 8 / 8 |
+| 1 | 512 | 6.35 | 6.13 | 9.28 | 31.55 | 34.64 | 26.80 | 3.63 | 8 / 8 / 8 |
+| 1 | 2048 | 8.08 | 6.16 | 19.95 | 31.96 | 35.38 | 27.02 | 14.11 | 9 / 9 / 8 |
+| 8 | 128 | 6.51 | 6.58 | 7.22 | 32.99 | 36.20 | 28.15 | 1.19 | 10 / 10 / 10 |
+| 8 | 512 | 7.24 | 6.86 | 10.52 | 33.26 | 36.03 | 28.28 | 4.32 | 10 / 10 / 10 |
+| 8 | 2048 | 10.79 | 8.01 | 23.37 | 33.04 | 36.33 | 28.16 | 16.87 | 16 / 16 / 10 |
+| 16 | 128 | 6.83 | 6.88 | 7.38 | 33.45 | 36.43 | 28.36 | n/a | 14 / 14 / 14 |
+| 16 | 512 | 8.18 | 7.48 | 10.67 | 33.45 | 36.48 | 28.52 | 4.33 | 14 / 14 / 14 |
+| 16 | 2048 | 15.55 | 10.74 | 23.67 | 34.58 | 36.75 | 29.04 | 16.84 | 24 / 24 / 14 |
+| 32 | 128 | 7.56 | 7.30 | 7.71 | 34.27 | 37.09 | 28.34 | 1.23 | 28 / 28 / 28 |
+| 32 | 512 | 10.82 | 8.54 | 11.05 | 34.86 | 40.30 | 28.77 | 4.41 | 28 / 28 / 28 |
+| 32 | 2048 | 26.61 | 16.51 | 24.81 | 35.79 | 37.98 | 30.45 | 17.14 | 41 / 41 / 28 |
+
+With graphs, the paged backend is slower than cuDNN in every config and slower than the
+default in every config but batch 32, context 2048. The default and cuDNN numbers are
+within about 0.3 ms of the 2026-12-26 runs.
+
+The kernel's time barely grows with batch (14.11 ms at batch 1, 17.14 ms at batch 32,
+context 2048), so it is latency-bound, not bandwidth-bound: 1.8 GB/s at batch 1 and
+47 GB/s at batch 32 against the rated 300 GB/s. Each thread block (one per sequence and
+KV head, 4 warps) walks its whole context alone, and every token costs seven dependent
+warp reductions, one per query head, plus an exponential. 2 to 64 blocks on 58 SMs leave
+almost nothing to hide that latency with.
+
+cuDNN's attention after the gather took about 1.5 ms at batch 32, context 2048, below
+the 2.7 ms floor in the table below. Not verified: each layer's freshly gathered K/V is
+34 MB, which fits the L4's 48 MB L2, so attention may read it from cache. If so, that
+floor is too pessimistic for gather-then-attend.
+
+Eager, paged is the fastest in every config, by 3.8 to 5.3 ms over the default: eager
+is launch-bound, and the kernel replaces the gather, the mask and SDPA launches.
+
+Offline with graphs, median of 3: default 867.7 tok/s, cuDNN 830.7 (its first trial,
+with capture, 224), paged 864.1. These contexts stay under about 100 tokens, where
+attention is a small part of a step. Peak `nvidia-smi` memory: 1690, 1694 and 1668 MiB.
+
 ## What a custom paged-attention kernel could still save
 
 From the 2026-12-26 profiles. The floor is reading K and V once at the L4's rated
@@ -220,7 +275,8 @@ Run 3: NVIDIA L4, torch 2.16.0+cu132, cuDNN 92801, nvcc 13.2 (V13.2.86), built w
 
 ## GCP spend
 
-13 runs, 161.4 VM-minutes in total by the Compute audit log, about $2.39 at $0.887/h
+14 runs, 182.4 VM-minutes in total by the Compute audit log, about $2.70 at $0.887/h
 (L4 $0.691/h, 4 vCPU, 16 GB RAM, 100 GB disk, asia-southeast1 list prices). The two
-cuDNN diagnosis runs took 6.5 and 6.7 minutes and the final cuDNN suite run 9.7. The three kernel correctness runs took 11.2, 7.0 and 12.9 (about
-$0.46).
+cuDNN diagnosis runs took 6.5 and 6.7 minutes and the final cuDNN suite run 9.7. The
+three kernel correctness runs took 11.2, 7.0 and 12.9 (about $0.46), and the paged
+benchmark run 21.0 ($0.31).

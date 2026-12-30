@@ -87,6 +87,16 @@ On CUDA it compares the paged and default backends on random GQA models (14:2 an
 tie (the cuDNN backend's check), under preemption and prefix-cache hits too, plus a
 teacher-forced logit error at most 1.2x the default backend's.
 
+## Measured: correct, but latency-bound
+
+Experimental, and off by default. On the L4 in float16 at `c6290f7`, the full suite
+passed (263 tests), but with CUDA graphs the paged backend was slower than cuDNN in
+every config and slower than the default in all but batch 32, context 2048: 19.95 ms
+a step at batch 1, context 2048, against 8.08 default and 6.16 cuDNN. The kernel's GPU
+time was 14.1 ms a step at batch 1 and 17.1 ms at batch 32 (context 2048): it hardly
+grows with batch, because a single block per (sequence, KV head) walks the whole
+context one token per warp at a time. [NOTES.md](../NOTES.md) has every config.
+
 ## Not yet
 
 - **Context splitting.** At batch 1 the grid is only 2 blocks (one per KV head) on the
