@@ -536,6 +536,11 @@ def main() -> None:
         help="prompt tokens to prefill between decode steps (0 disables chunking)",
     )
     parser.add_argument(
+        "--min-prefill-chunk-tokens", type=int, default=64,
+        help="decode first rather than prefill a chunk shorter than this, except a "
+        "prompt's last piece",
+    )
+    parser.add_argument(
         "--attention-backend", choices=["default", "cudnn", "paged"], default="default",
         help="attention kernel: cudnn uses cuDNN SDPA, paged our paged decode kernel "
         "(both experimental, CUDA only)",
@@ -569,6 +574,7 @@ def main() -> None:
         max_num_seqs=args.max_num_seqs,
         enable_prefix_cache=not args.no_prefix_cache,
         prefill_chunk_tokens=args.prefill_chunk_tokens or None,
+        min_prefill_chunk_tokens=args.min_prefill_chunk_tokens,
         cuda_graphs=args.cuda_graphs,
         attention_backend=args.attention_backend,
     )
