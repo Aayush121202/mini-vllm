@@ -45,7 +45,8 @@ COPY pyproject.toml README.md LICENSE ./
 COPY mini_vllm ./mini_vllm
 COPY bench ./bench
 COPY tests ./tests
-RUN pip install -e ".[serving,cuda,dev]" \
+# structured: response_format support, named here rather than relying on dev to pull it in.
+RUN pip install -e ".[serving,structured,cuda,dev]" \
  && python -c "import torch; print('torch', torch.__version__, 'cuda', torch.version.cuda)"
 
 # Ubuntu 24.04 images ship a user "ubuntu" with UID 1000; replace it with our own.

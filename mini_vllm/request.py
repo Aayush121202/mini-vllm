@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from typing import Any
 
 
 class RequestStatus(Enum):
@@ -13,6 +14,8 @@ class RequestStatus(Enum):
     FINISHED_STOPPED = auto()
     FINISHED_LENGTH = auto()
     FINISHED_ABORTED = auto()
+    # This request alone failed (e.g. its grammar); the rest of the batch carries on.
+    FINISHED_ERROR = auto()
 
     @property
     def is_finished(self) -> bool:
@@ -20,6 +23,7 @@ class RequestStatus(Enum):
             RequestStatus.FINISHED_STOPPED,
             RequestStatus.FINISHED_LENGTH,
             RequestStatus.FINISHED_ABORTED,
+            RequestStatus.FINISHED_ERROR,
         )
 
 
@@ -59,6 +63,12 @@ class Request:
     num_computed_tokens: int = 0
     # Set by the scheduler: the most this request can generate and still fit in the pool.
     max_output_tokens: int | None = None
+    # Structured output: an xgrammar GrammarMatcher, opaque here. None = unconstrained.
+    grammar: Any = None
+    # Where the output is in a UTF-8 character (structured.UTF8_*), for the UTF-8 guard
+    # applied with the grammar. Kept across preemption, as the matcher is.
+    utf8_state: int | None = None
+    error: str | None = None
 
     @property
     def num_prompt_tokens(self) -> int:
@@ -112,6 +122,7 @@ class RequestOutput:
     new_token_ids: list[int]  # delta produced by this step
     finished: bool
     finish_reason: str | None = None
+    error: str | None = None  # set with finish_reason "error"
 
     @classmethod
     def from_request(cls, req: Request, new_token_ids: list[int]) -> RequestOutput:
@@ -121,6 +132,7 @@ class RequestOutput:
                 RequestStatus.FINISHED_STOPPED: "stop",
                 RequestStatus.FINISHED_LENGTH: "length",
                 RequestStatus.FINISHED_ABORTED: "abort",
+                RequestStatus.FINISHED_ERROR: "error",
             }[req.status]
         return cls(
             request_id=req.request_id,
@@ -129,4 +141,5 @@ class RequestOutput:
             new_token_ids=new_token_ids,
             finished=req.status.is_finished,
             finish_reason=reason,
+            error=req.error,
         )

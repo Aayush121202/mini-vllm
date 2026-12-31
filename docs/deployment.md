@@ -111,6 +111,9 @@ everything, and time to first token grows without limit. Rejections are counted 
   number.
 - `ignore_eos: true` keeps generating to `max_tokens`. Loadgen uses it so every request
   produces exactly its trace length.
+- `response_format` (`json_object` or `json_schema`) constrains the output to JSON, if
+  the image has the `structured` extra, as this one does. A schema that cannot be
+  enforced is a 400. See [structured-output.md](structured-output.md).
 
 The server writes one JSON log line per finished request: id, prompt and output tokens,
 TTFT, TPOT, end-to-end time, finish reason and preemptions.
@@ -138,6 +141,10 @@ with `mini_vllm_`.
 | `running`, `waiting` | gauge | requests in the batch, and waiting for admission |
 | `kv_utilization`, `blocks_used`, `blocks_total` | gauge | KV pool use (see the limitations) |
 | `ready`, `warm_up{what}` | gauge | readiness and the warm-up report |
+| `grammar_cache_{hits,misses,evictions}_total`, `grammar_cache_entries` | counter, gauge | compiled `response_format` grammars |
+| `grammar_compile_seconds` | histogram | compiling one grammar |
+| `token_mask_fill_seconds` | histogram | host time filling token masks, per step with constrained requests |
+| `gpu_{busy,idle,sampling,no_work}_seconds_total`, `gpu_idle_gaps_total`, `gpu_{unconstrained,constrained}_steps_total` | counter | only with `--measure-gpu-idle`: GPU stream time of unconstrained steps (sampling included), and the empty-stream gaps between them while work was pending. Gaps with no work pending are counted separately and are not idle. See `mini_vllm/idle.py`. |
 
 The gauges and engine counters are read from `LLMEngine.stats()` only when Prometheus
 scrapes, so they add nothing to the step loop. A prefill chunk that samples no token

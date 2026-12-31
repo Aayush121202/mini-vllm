@@ -34,8 +34,14 @@ from pydantic import BaseModel, Field
 from mini_vllm.cuda_graphs import batch_bucket, context_bucket
 from mini_vllm.detokenizer import IncrementalDetokenizer
 from mini_vllm.engine import LLMEngine
+from mini_vllm.idle import GpuIdleMeter
 from mini_vllm.metrics import ServerMetrics
 from mini_vllm.request import SamplingParams
+from mini_vllm.structured import (
+    DEFAULT_CACHE_SIZE,
+    DEFAULT_MAX_SCHEMA_BYTES,
+    SchemaError,
+)
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -70,6 +76,8 @@ class ChatCompletionRequest(BaseModel):
     # vLLM's extension: generate exactly max_tokens, for load tests that replay a trace's
     # output lengths. Off by default.
     ignore_eos: bool = False
+    # OpenAI's structured output: {"type": "text" | "json_object" | "json_schema", ...}.
+    response_format: dict | None = None
 
     def to_sampling_params(self, eos_token_id: int | None) -> SamplingParams:
         return SamplingParams(
@@ -144,6 +152,23 @@ def warm_up_engine(engine: LLMEngine) -> dict:
         report["graph_captures"] = graphs.stats.captures
         report["graph_capture_seconds"] = graphs.stats.capture_seconds
 
+    # Structured output, if xgrammar is installed: build the tokenizer info and compiler
+    # (about 0.4 s for Qwen's vocab) and run one constrained request, so the first real
+    # one pays neither. The cache is emptied again, counters included.
+    try:
+        g0 = time.perf_counter()
+        grammars = engine.grammars
+        fmt = {"type": "json_schema",
+               "json_schema": {"name": "warmup", "schema": {"type": "boolean"}}}
+        p = SamplingParams(temperature=0.0, max_tokens=8)
+        engine.add_request("warmup-structured", [1 % vocab], p, grammars.get(fmt))
+        drain()
+        grammars.clear()
+        report["structured_output_seconds"] = time.perf_counter() - g0
+    except SchemaError as exc:
+        logger.info("structured output disabled: %s", exc)
+        report["structured_output_seconds"] = None
+
     if scheduler.prefix_cache is not None:
         scheduler.prefix_cache.evict(len(scheduler.prefix_cache.blocks))
     report["seconds"] = time.perf_counter() - t0
@@ -159,9 +184,11 @@ class AsyncEngine:
     """
 
     def __init__(
-        self, engine: LLMEngine, metrics: ServerMetrics | None = None, *, warm_up: bool = True
+        self, engine: LLMEngine, metrics: ServerMetrics | None = None, *, warm_up: bool = True,
+        measure_gpu_idle: bool = False,
     ) -> None:
         self.engine = engine
+        self.measure_gpu_idle = measure_gpu_idle
         self.metrics = metrics or ServerMetrics(engine)
         self.warm_up = warm_up
         self.ready = False
@@ -246,10 +273,14 @@ class AsyncEngine:
         else:
             self.metrics.mark_ready({})
             self.ready = True
+        if self.measure_gpu_idle:  # after warm-up, so its steps are not counted
+            self.engine.idle_meter = GpuIdleMeter(self.engine.runner.device)
         while True:
             self._apply_commands()
             if self._gpu_events:
                 self._observe_gpu_steps()
+            if self.engine.idle_meter is not None:
+                self.engine.idle_meter.poll()  # never blocks: only steps the GPU passed
             if not self.engine.has_unfinished_requests():
                 await asyncio.sleep(IDLE_POLL_SECONDS)
                 continue
@@ -283,6 +314,7 @@ class AsyncEngine:
         request_id: str | None = None,
         received: float | None = None,
         usage: dict | None = None,
+        grammar=None,
     ) -> AsyncIterator:
         """Yield (text, finish_reason) pairs.
 
@@ -297,7 +329,9 @@ class AsyncEngine:
         queue: asyncio.Queue = asyncio.Queue()
         self.queues[request_id] = queue
         detok = IncrementalDetokenizer(self.engine.get_tokenizer(), stop_strings=stop_strings)
-        self._commands.append((self.engine.add_request, request_id, prompt_token_ids, params))
+        self._commands.append(
+            (self.engine.add_request, request_id, prompt_token_ids, params, grammar)
+        )
         first = last = None
         finish_reason = None
 
@@ -322,6 +356,10 @@ class AsyncEngine:
                     finish_reason = "stop"
                     yield "", "stop"
                     return
+                if output.finished and output.finish_reason == "error":
+                    # This request alone failed (its grammar); the batch carried on.
+                    finish_reason = "error"
+                    raise EngineError(output.error or "generation failed")
                 if output.finished:
                     tail = detok.flush()
                     if tail:
@@ -359,11 +397,14 @@ def build_app(
     *,
     warm_up: bool = True,
     max_waiting: int | None = None,
+    measure_gpu_idle: bool = False,
 ) -> FastAPI:
     """``max_waiting``: refuse new requests with 429 once this many are waiting for
-    admission, rather than let queueing delay grow without bound. None means never."""
+    admission, rather than let queueing delay grow without bound. None means never.
+    ``measure_gpu_idle``: export GPU idle time between steps (mini_vllm.idle)."""
     metrics = ServerMetrics(engine)
-    async_engine = AsyncEngine(engine, metrics, warm_up=warm_up)
+    async_engine = AsyncEngine(engine, metrics, warm_up=warm_up,
+                               measure_gpu_idle=measure_gpu_idle)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -429,13 +470,22 @@ def build_app(
                 detail=f"{max_waiting} requests already waiting; retry later",
                 headers={"Retry-After": "1"},
             )
+        grammar = None
+        if request.response_format is not None:
+            try:
+                # A worker thread: compiling a new schema can take a while, and must not
+                # hold up the event loop or the engine.
+                grammar = await asyncio.to_thread(engine.grammars.get, request.response_format)
+            except SchemaError as exc:
+                metrics.rejected.labels("response_format").inc()
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         params = request.to_sampling_params(tokenizer.eos_token_id)
         created = int(time.time())
         request_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         usage: dict = {}
         stream = async_engine.generate(
             prompt_token_ids, params, request.stop_strings,
-            request_id=request_id, received=received, usage=usage,
+            request_id=request_id, received=received, usage=usage, grammar=grammar,
         )
 
         if request.stream:
@@ -557,6 +607,19 @@ def main() -> None:
         "--no-warm-up", dest="warm_up", action="store_false",
         help="serve at once instead of warming up first (/ready is 200 immediately)",
     )
+    parser.add_argument(
+        "--grammar-cache-size", type=int, default=DEFAULT_CACHE_SIZE,
+        help="compiled response_format grammars kept, least recently used out",
+    )
+    parser.add_argument(
+        "--max-schema-bytes", type=int, default=DEFAULT_MAX_SCHEMA_BYTES,
+        help="400 for a response_format schema larger than this, compacted",
+    )
+    parser.add_argument(
+        "--measure-gpu-idle", action="store_true",
+        help="export GPU idle time between steps while work is pending (the overlap "
+        "scheduling gate; see mini_vllm/idle.py)",
+    )
     parser.add_argument("--log-level", default="info")
     args = parser.parse_args()
     logging.basicConfig(
@@ -577,10 +640,13 @@ def main() -> None:
         min_prefill_chunk_tokens=args.min_prefill_chunk_tokens,
         cuda_graphs=args.cuda_graphs,
         attention_backend=args.attention_backend,
+        grammar_cache_size=args.grammar_cache_size,
+        max_schema_bytes=args.max_schema_bytes,
     )
     engine.get_tokenizer()  # load before serving so the first request is not slow
     print(repr(engine.runner))
-    app = build_app(engine, args.model, warm_up=args.warm_up, max_waiting=args.max_waiting)
+    app = build_app(engine, args.model, warm_up=args.warm_up, max_waiting=args.max_waiting,
+                    measure_gpu_idle=args.measure_gpu_idle)
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
 
 

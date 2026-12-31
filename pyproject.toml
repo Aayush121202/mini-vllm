@@ -16,7 +16,10 @@ dependencies = [
 serving = ["fastapi", "uvicorn[standard]", "pydantic>=2", "prometheus_client>=0.20"]
 # Builds the paged-attention CUDA kernel on first use; also needs nvcc matching torch's CUDA.
 cuda = ["ninja"]
-dev = ["pytest>=8", "pytest-timeout", "ruff", "httpx", "fastapi", "uvicorn[standard]", "prometheus_client>=0.20"]
+# response_format (JSON-constrained decoding). Capped below 0.3: the schema checks in
+# mini_vllm/structured.py were measured against 0.2.x.
+structured = ["xgrammar>=0.2.9,<0.3"]
+dev = ["pytest>=8", "pytest-timeout", "ruff", "httpx", "fastapi", "uvicorn[standard]", "prometheus_client>=0.20", "xgrammar>=0.2.9,<0.3"]
 
 [build-system]
 requires = ["setuptools>=68"]
