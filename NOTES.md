@@ -535,6 +535,108 @@ saturation, but within the spread:
 That fits the size of the saving: about 1 s of GPU time per backend, over 12 runs
 that took 310 s in total (17-46 s each) on main's default backend.
 
+## 2026-12-31: structured output and the overlap-scheduling gate (`0a5a54c`)
+
+One VM: NVIDIA L4, float16, torch 2.16.0+cu132, nvcc 13.2, driver 580.196.07, 4 vCPUs.
+The xgrammar version on the VM was not recorded: the package was installed as
+`xgrammar>=0.2.9,<0.3` and the script's version print failed (xgrammar has no
+`__version__`). The Mac runs 0.2.9.
+
+Tests first: `pytest -m "not slow"` passed 440 of 440, none skipped (so every CUDA test
+ran), and `pytest -m slow tests/test_structured_output_slow.py` passed 6 of 6.
+
+### Structured output: cost per decode step
+
+```bash
+python bench/structured_overhead.py --dtype float16 --cuda-graphs --backends default paged \
+  --batch-sizes 1 8 32 --trials 3
+```
+
+Every request in the batch is constrained, by an array-of-digits schema that cannot
+finish within the 128 output tokens, so every run decodes the same steps. The table
+gives the host step time, the median of 3 trials (the CUDA-event step time is within
+0.05 ms of it everywhere). "Grammar only" turns the UTF-8 guard off, to isolate its cost.
+The server always runs grammar + guard.
+
+| backend | batch | unconstrained | grammar only | grammar + guard | guard's share | mask fill: grammar → + guard |
+|---|---:|---:|---:|---:|---:|---:|
+| default | 1 | 5.98 ms | 6.34 | 6.32 | −0.01 | 0.068 → 0.085 ms |
+| default | 8 | 6.60 | 7.06 | 7.13 | +0.07 | 0.266 → 0.377 |
+| default | 32 | 8.64 | 9.50 | 9.67 | +0.17 | 0.884 → 1.29 |
+| paged | 1 | 6.03 | 6.34 | 6.40 | +0.06 | 0.068 → 0.085 |
+| paged | 8 | 6.42 | 6.90 | 6.94 | +0.03 | 0.266 → 0.374 |
+| paged | 32 | 7.13 | 8.07 | 8.28 | +0.22 | 0.889 → 1.29 |
+
+- **At batch 32 with every request constrained, structured output costs +12% step time
+  on default (8.64 → 9.67 ms) and +16% on paged (7.13 → 8.28 ms).** TPOT at batch 32:
+  11.9 → 13.1 ms (default), 10.6 → 11.7 ms (paged).
+- **The guard:** about 13 µs of mask fill per constrained row on the VM's CPU (2.3 µs
+  for the AND alone on the Mac). Building its tables took 0.53 and 0.72 s at warm-up.
+- **Compiling this schema:** 1.4 to 1.5 ms cold, 0.07 ms from the cache.
+- **Open, not profiled:** the mask fill does not appear to be hidden behind the forward
+  pass. The masks are filled after the forward is queued, so the fill was meant to
+  overlap it. But the extra step time is about the host fill time at every batch size
+  (+0.86 ms against 0.88 ms of fill, default at batch 32, grammar only), which would
+  not happen if it overlapped.
+
+### Step 4a: GPU idle time, and the gate
+
+The rule, fixed before the results were seen (`a937581`): the gate is decided by the
+paged backend in `bench/gpu_idle.py`, at concurrency 8 and at 32. At each, take the
+median idle fraction over the trials. Overlap scheduling is built only if both medians
+are at least 10%. Everything else is supporting evidence.
+
+What is measured (`mini_vllm/idle.py`):
+- Busy is a step's GPU stream time, from its first GPU work to the end of sampling.
+- Idle is the gap from one step's end to the next step's launch, counted only if work
+  was pending at every step boundary in it.
+- Gaps with nothing to do are no-work time, not idle. Steps with a constrained request
+  are excluded.
+- Idle fraction = idle ÷ (busy + idle).
+
+```bash
+python bench/gpu_idle.py --dtype float16 --cuda-graphs --backends default paged \
+  --concurrency 1 8 32 --num-requests 32 --input-tokens 128 1024 --output-tokens 64 192 --trials 3
+```
+
+| backend | concurrency | idle per trial | median | gap p50 | gap p99 | output tok/s |
+|---|---:|---|---:|---:|---:|---:|
+| **paged** | **8** | 2.05, 2.02, 2.07% | **2.05%** | 0.16 ms | 0.27-0.28 ms | 859-876 |
+| **paged** | **32** | 3.02, 2.67, 2.77% | **2.77%** | 0.26-0.29 ms | 0.40-0.65 ms | 1,728-1,846 |
+| paged | 1 | 1.41, 1.38, 1.40% | 1.40% | 0.09 ms | 0.13-0.15 ms | 153-155 |
+| default | 1 | 1.37, 1.32, 1.36% | 1.36% | 0.09 ms | 0.15-0.17 ms | 143-144 |
+| default | 8 | 1.67, 1.78, 1.76% | 1.76% | 0.16 ms | 0.27-0.30 ms | 704-731 |
+| default | 32 | 1.86, 2.07, 2.03% | 2.03% | 0.28-0.36 ms | 0.48-0.59 ms | 1,149-1,203 |
+
+Every run had 0 no-work gaps, 0 constrained steps, 0 preemptions and 0 graph recordings.
+Sampling took about 13-17 µs of GPU time per step.
+
+**The gate failed: 2.05% and 2.77%, against 10%. So overlap scheduling is not built.**
+
+Supporting evidence, not deciding: the server with `--measure-gpu-idle` under
+`bench/loadgen.py --mode poisson --rates 1 2 4 --num-requests 60 --input-tokens 128 1024
+--output-tokens 32 256`, with loadgen on the same 4 vCPUs as the server.
+
+| backend | 1 req/s | 2 req/s | 4 req/s |
+|---|---:|---:|---:|
+| default: idle | 7.1% | 7.9% | 8.5% |
+| paged: idle | 7.7% | 8.6% | 9.4% |
+| no-work time left out (default / paged) | 28.1 / 30.0 s | 5.8 / 7.0 s | 0.5 / 0.7 s |
+
+- Idle rises with rate and stays under 10% at every rate. The difference from in-process
+  (2-3%) is the server's own host work between steps (the asyncio handoff, HTTP), plus
+  loadgen competing for the same CPUs.
+- Every rate met the SLO (TTFT p99 at most 75 ms, ITL p99 at most 37.4 ms), with 0
+  errors, 0 preemptions and 0 graph recordings.
+
+**Limit: idle is a lower bound.** A step's busy window starts at its first GPU operation,
+the input upload inside `runner.execute`. The host's remaining input preparation (the
+attention metadata, staging into the graph buffers) runs after that point. It counts as
+busy even while the GPU waits for it, so the true idle time, and what overlap could
+hide, may be somewhat larger. To reach 10% at concurrency 32 would take about 0.7 ms
+more per step. That part was not measured: it would need a mark just before the forward
+launches.
+
 ## What a custom paged-attention kernel could still save
 
 From the 2026-12-26 profiles. The floor is reading K and V once at the L4's rated
@@ -582,7 +684,7 @@ Run 3: NVIDIA L4, torch 2.16.0+cu132, cuDNN 92801, nvcc 13.2 (V13.2.86), built w
 
 ## GCP spend
 
-20 runs, 360.9 VM-minutes in total by the Compute audit log, about $5.34 at $0.887/h
+21 runs, 381.8 VM-minutes in total by the Compute audit log, about $5.65 at $0.887/h
 (L4 $0.691/h, 4 vCPU, 16 GB RAM, 100 GB disk, asia-southeast1 list prices). The two
 cuDNN diagnosis runs took 6.5 and 6.7 minutes and the final cuDNN suite run 9.7. The
 three kernel correctness runs took 11.2, 7.0 and 12.9 (about $0.46), and the paged
@@ -592,4 +694,5 @@ Minimum prefill chunk: the first attempt stopped itself at its import check afte
 minutes ($0.20), before any test or benchmark. The check ran `python -c` from the
 branch's directory, which Python searches before `PYTHONPATH`, so both checkouts appeared
 to import the branch. The check was fixed to launch the way the benchmark does,
-reproduced on the Mac first, and the rerun took 39.7 ($0.59).
+reproduced on the Mac first, and the rerun took 39.7 ($0.59). Structured output and
+the idle gate: 20.9 ($0.31).

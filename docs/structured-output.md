@@ -21,8 +21,9 @@
    grammar the output so far has reached.
 3. **Mask.** At each step that samples, the engine asks every constrained request's
    matcher for its allowed next tokens: one bit per vocab id in an int32 row of a reused
-   host buffer. On CUDA the forward pass is already queued at that point, so this host
-   work overlaps it. Each row is then AND-ed with the **UTF-8 guard** (below).
+   host buffer. On CUDA this runs after the forward pass is queued, which was meant to
+   hide it behind the forward. On the L4 it does not appear to be hidden: see *Measured
+   cost* below. Each row is then AND-ed with the **UTF-8 guard** (below).
    Unconstrained requests in the same batch get no row.
 4. **Sample.** The sampler uploads those rows in one non-blocking copy and sets every
    disallowed logit to -inf **before** temperature, top-k, top-p or the greedy argmax.
@@ -82,8 +83,8 @@ xgrammar's grammar, no such byte was ever accepted outside a string.
   matches added tokens by their text, so it would let `<|im_start|>` into a JSON string,
   and the client would never see it.
 - **Cost.** On the host (M-series CPU), about 2.3 µs per constrained row for the AND
-  over 4,748 words, and 1.4 µs per token to advance. The L4 numbers come from
-  `bench/structured_overhead.py`, which runs the grammar with and without the guard.
+  over 4,748 words, and 1.4 µs per token to advance. On the L4 VM's CPU the guard adds
+  about 13 µs of mask fill per row. See *Measured cost* below.
 
 Measured on the tests' random-weight model (CPU, float32, 24 seeds per schema):
 
@@ -92,6 +93,28 @@ Measured on the tests' random-weight model (CPU, float32, 24 seeds per schema):
 | `minLength`/`maxLength` string | 15/24 unparseable (control bytes) | 0/24 |
 | `propertyNames` with lengths | 12/24 unparseable (control bytes) | 0/24 |
 | plain string | 2/24 invalid UTF-8 | 0/24 |
+
+## Measured cost
+
+NVIDIA L4, float16, CUDA graphs, every request in the batch constrained, from
+`python bench/structured_overhead.py --dtype float16 --cuda-graphs --backends default paged
+--batch-sizes 1 8 32 --trials 3`. Median host step time over 3 trials, grammar + guard
+against unconstrained:
+
+| batch | default | paged |
+|---:|---|---|
+| 1 | 5.98 → 6.32 ms | 6.03 → 6.40 ms |
+| 8 | 6.60 → 7.13 ms | 6.42 → 6.94 ms |
+| 32 | 8.64 → 9.67 ms (+12%) | 7.13 → 8.28 ms (+16%) |
+
+- Of the cost at batch 32, the guard is 0.17 ms (default) and 0.22 ms (paged).
+- The host mask fill at batch 32 is 0.88 ms for the grammar alone, 1.29 ms with the
+  guard.
+- **Open, not profiled:** the step grows by about the fill time, so the fill does not
+  appear to be hidden behind the forward pass, although it runs after the forward is
+  queued.
+
+Full table: NOTES.md, 2026-12-31.
 
 ## The grammar cache
 
@@ -161,5 +184,6 @@ Schemas nested deeper than 32 levels are refused too.
   them raw anyway. They can still appear escaped (`\t`, `\n`) in unbounded strings.
 - **Compile time is not bounded**, except through the schema-size cap. A compile cannot
   be cancelled once it starts.
-- **Overlap scheduling would need a second mask buffer.** Today, reusing one host buffer
+- **Overlap scheduling (not built: the idle gate failed, see NOTES.md) would need a second
+  mask buffer.** Today, reusing one host buffer
   is safe because each step waits for its sampled ids, which also waits for the upload.

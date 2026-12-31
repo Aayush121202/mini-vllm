@@ -226,13 +226,14 @@ The cuDNN backend's greedy test is relaxed; the default backend's exact-match te
 
 ## Structured output
 
-`response_format` (`json_object` or `json_schema`) constrains generation to JSON with xgrammar (`pip install 'mini-vllm[structured]'`). Each constrained request's matcher fills a token bitmask on the host. The sampler applies it to the raw logits, before temperature, top-k and top-p, and the request finishes when the grammar does. Unconstrained requests in the same batch are untouched. Schema keywords that xgrammar 0.2.9 compiles but does not enforce are refused with a 400, not silently ignored. A UTF-8 guard ANDed into each mask keeps the output strict RFC 3629 UTF-8 with no raw control characters, which xgrammar alone does not. Details, the supported keywords and the limitations: [docs/structured-output.md](docs/structured-output.md).
+`response_format` (`json_object` or `json_schema`) constrains generation to JSON with xgrammar (`pip install 'mini-vllm[structured]'`). Each constrained request's matcher fills a token bitmask on the host. The sampler applies it to the raw logits, before temperature, top-k and top-p, and the request finishes when the grammar does. Unconstrained requests in the same batch are untouched. Schema keywords that xgrammar 0.2.9 compiles but does not enforce are refused with a 400, not silently ignored. A UTF-8 guard ANDed into each mask keeps the output strict RFC 3629 UTF-8 with no raw control characters, which xgrammar alone does not. On the L4 at batch 32 with every request constrained, it costs +12% step time on the default backend and +16% on paged. Details, the supported keywords and the limitations: [docs/structured-output.md](docs/structured-output.md).
 
 ## Limitations and roadmap
 
 Not implemented yet:
 
 - **Fused paged-attention kernel: decode only, experimental.** Behind `--attention-backend paged`. With graphs it beats the default at context 2048 at every batch size and cuDNN at batch 8 to 32; at batch 1 it ties cuDNN, where two launches per layer (partition and merge) set a floor of about 28 µs per call (see [Results](#results) and [docs/paged-attention.md](docs/paged-attention.md)). Not done: prefill through the kernel, and making it the default. FlashAttention-2 is not a drop-in: its paged cache needs pages of a multiple of 256 tokens (ours are 16), and its wheels stop at torch 2.8.
+- **Overlap scheduling: measured, not built.** Preparing step N+1 on the host while the GPU runs step N only pays if the GPU sits idle between steps. On the L4 (float16, CUDA graphs, paged backend, `bench/gpu_idle.py`) it was idle 2.05% of the time at concurrency 8 and 2.77% at 32. The gate, fixed before the run, was 10%. Through the HTTP server under loadgen it was 7.1-9.4%. Both figures are lower bounds (see NOTES.md, 2026-12-31). `--measure-gpu-idle` exports the measurement.
 - **Tensor parallelism.** Single-GPU only. Planned.
 - **Batched prefill, swap-to-CPU, speculative decoding, quantisation.** Preempted requests are recomputed rather than swapped.
 
