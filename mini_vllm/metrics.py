@@ -68,6 +68,16 @@ class _EngineCollector:
             "CUDA graphs recorded after warm-up (each one stalls decoding while it records)",
             value=captures - m.baseline.get("graph_captures", 0),
         )
+        cache = m.engine._grammars
+        for name, help_text in (("hits", "response_format grammars found in the cache"),
+                                ("misses", "response_format grammars compiled"),
+                                ("evictions", "Compiled grammars dropped from the cache")):
+            yield CounterMetricFamily(
+                f"{PREFIX}_grammar_cache_{name}", help_text,
+                value=getattr(cache, name) if cache is not None else 0,
+            )
+        yield GaugeMetricFamily(f"{PREFIX}_grammar_cache_entries", "Compiled grammars cached",
+                                value=len(cache) if cache is not None else 0)
         yield GaugeMetricFamily(f"{PREFIX}_ready", "1 once warm-up has finished", value=m.ready)
         warm = GaugeMetricFamily(f"{PREFIX}_warm_up", "What warm-up did", labels=["what"])
         for key, value in m.warm_up.items():
@@ -124,6 +134,17 @@ class ServerMetrics:
             "GPU stream time of one engine step, from CUDA events (CUDA only)",
             ["kind"], buckets=STEP_BUCKETS, registry=r,
         )
+        self.grammar_compile = Histogram(
+            f"{PREFIX}_grammar_compile_seconds", "Compiling one response_format grammar",
+            buckets=STEP_BUCKETS + (2.0, 5.0, 10.0), registry=r,
+        )
+        self.mask_fill = Histogram(
+            f"{PREFIX}_token_mask_fill_seconds",
+            "Host time filling token masks for one step's constrained requests",
+            buckets=STEP_BUCKETS, registry=r,
+        )
+        engine.on_grammar_compile = self.grammar_compile.observe
+        engine.on_mask_fill = self.mask_fill.observe
         self.requests = Counter(
             f"{PREFIX}_requests", "Finished requests", ["finish_reason"], registry=r,
         )

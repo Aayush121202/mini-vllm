@@ -8,6 +8,10 @@ the scheduler remake its decision every iteration.
 from __future__ import annotations
 
 import itertools
+import logging
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
@@ -16,9 +20,20 @@ from mini_vllm.cache import PagedKVCache, build_attn_metadata
 from mini_vllm.config import ModelConfig, parse_dtype
 from mini_vllm.cuda_graphs import DecodeGraphs
 from mini_vllm.model import build_model, resolve_model_path, set_attention_backend
-from mini_vllm.request import Request, RequestOutput, SamplingParams
+from mini_vllm.request import Request, RequestOutput, RequestStatus, SamplingParams
 from mini_vllm.sampler import Sampler
 from mini_vllm.scheduler import Scheduler
+from mini_vllm.structured import (
+    DEFAULT_CACHE_SIZE,
+    DEFAULT_MAX_SCHEMA_BYTES,
+    UTF8_REJECT,
+    UTF8_START,
+    GrammarCache,
+    SchemaError,
+    TokenMasker,
+)
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_NUM_BLOCKS = 1024
 DEFAULT_BLOCK_SIZE = 16
@@ -153,6 +168,8 @@ class LLMEngine:
         min_prefill_chunk_tokens: int = 64,
         cuda_graphs: bool = False,
         attention_backend: str = "default",
+        grammar_cache_size: int = DEFAULT_CACHE_SIZE,
+        max_schema_bytes: int = DEFAULT_MAX_SCHEMA_BYTES,
     ) -> None:
         path = resolve_model_path(model_path)
         self.config = ModelConfig.from_json(path)
@@ -177,20 +194,58 @@ class LLMEngine:
         # get tokens/s, which keeps all windowing on the client and no timers here.
         self.total_output_tokens = 0
         self.tokenizer = None  # lazily loaded; only generate() needs it
+        # Structured output, built on first use (xgrammar is optional).
+        self._grammar_cache_size = grammar_cache_size
+        self._max_schema_bytes = max_schema_bytes
+        self._grammars: GrammarCache | None = None
+        self._grammars_lock = threading.Lock()
+        self._masker: TokenMasker | None = None
+        # Metrics hooks (the server's): host seconds spent filling token masks, once per
+        # step with constrained requests; and seconds per grammar compile.
+        self.on_mask_fill: Callable[[float], None] | None = None
+        self.on_grammar_compile: Callable[[float], None] | None = None
 
     # -- contract -----------------------------------------------------------------
+
+    @property
+    def grammars(self) -> GrammarCache:
+        """Compiled-grammar cache. Raises StructuredOutputUnavailable without xgrammar."""
+        with self._grammars_lock:
+            if self._grammars is None:
+                try:
+                    self._grammars = GrammarCache(
+                        self.get_tokenizer(), self.config.vocab_size,
+                        max_entries=self._grammar_cache_size,
+                        max_schema_bytes=self._max_schema_bytes,
+                    )
+                except SchemaError:
+                    raise
+                except Exception as exc:
+                    raise SchemaError(f"structured output is unavailable: {exc}") from exc
+                self._grammars.on_compile = self._grammar_compiled
+            return self._grammars
+
+    def _grammar_compiled(self, seconds: float) -> None:
+        if self.on_grammar_compile is not None:
+            self.on_grammar_compile(seconds)
 
     def add_request(
         self,
         request_id: str | None,
         prompt_token_ids: list[int],
         sampling_params: SamplingParams | None = None,
+        grammar=None,
     ) -> str:
+        """``grammar``: a compiled grammar from ``self.grammars.get(...)``, or None."""
         if not prompt_token_ids:
             raise ValueError("prompt_token_ids must be non-empty")
         request_id = request_id or f"req-{next(self._counter)}"
         params = sampling_params or SamplingParams()
-        self.scheduler.add(Request(request_id, list(prompt_token_ids), params))
+        request = Request(request_id, list(prompt_token_ids), params)
+        if grammar is not None:
+            request.grammar = self.grammars.matcher(grammar)
+            request.utf8_state = UTF8_START
+        self.scheduler.add(request)
         if params.seed is not None:
             gen = torch.Generator(device=self.runner.device)
             gen.manual_seed(params.seed)
@@ -233,22 +288,93 @@ class LLMEngine:
                 return []  # more chunks to come, so there is nothing to sample yet
             self.scheduler.register_prefix(requests[0])
 
+        # The forward pass is queued on the GPU by now, so filling masks on the host
+        # overlaps it. A failure here is that request's alone (see _fail).
+        failed: dict[int, str] = {}
+        token_mask = self._fill_token_masks(requests, failed)
+
         sampled = self.sampler(
             logits,
             [r.sampling_params for r in requests],
             [self._generators.get(r.request_id) for r in requests],
+            token_mask=token_mask,
         )
 
         outputs = []
-        self.total_output_tokens += len(requests)
-        for request, token_id in zip(requests, sampled.tolist()):
+        for i, (request, token_id) in enumerate(zip(requests, sampled.tolist())):
+            if i in failed:
+                outputs.append(self._fail(request, failed[i]))
+                continue
+            if request.grammar is not None:
+                error = self._advance_grammar(request, token_id)
+                if error is not None:
+                    outputs.append(self._fail(request, error))
+                    continue
             request.append_token(token_id)
-            request.check_stop()
+            self.total_output_tokens += 1
+            if request.grammar is not None and request.grammar.is_terminated():
+                # Ends on the grammar's own stop token, whatever ignore_eos says: no
+                # token is valid after it.
+                request.status = RequestStatus.FINISHED_STOPPED
+            else:
+                request.check_stop()
             outputs.append(RequestOutput.from_request(request, [token_id]))
             if request.status.is_finished:
-                self.scheduler.finish(request)
-                self._generators.pop(request.request_id, None)
+                self._release(request)
         return outputs
+
+    def _fill_token_masks(self, requests: list[Request], failed: dict[int, str]):
+        """Host bitmask rows for the constrained requests, as the sampler's token_mask."""
+        constrained = [i for i, r in enumerate(requests) if r.grammar is not None]
+        if not constrained:
+            return None
+        t0 = time.perf_counter()
+        if self._masker is None:
+            self._masker = TokenMasker(
+                self.config.vocab_size, self.scheduler.max_num_seqs, self.runner.device
+            )
+        rows = []
+        for i in constrained:
+            state = requests[i].utf8_state
+            guard = None if state is None else self._grammars.utf8.masks[state]
+            try:
+                self._masker.fill(len(rows), requests[i].grammar, guard)
+            except Exception as exc:  # noqa: BLE001 - any grammar failure fails the request
+                failed[i] = f"structured output failed: {exc}"
+                continue
+            rows.append(i)
+        if self.on_mask_fill is not None:
+            self.on_mask_fill(time.perf_counter() - t0)
+        if not rows:
+            return None
+        return rows, self._masker.rows(len(rows))
+
+    def _advance_grammar(self, request: Request, token_id: int) -> str | None:
+        if request.utf8_state is not None:
+            state = self._grammars.utf8.advance(request.utf8_state, token_id)
+            if state == UTF8_REJECT:
+                return f"structured output failed: token {token_id} is not valid UTF-8 here"
+            request.utf8_state = state
+        try:
+            accepted = request.grammar.accept_token(token_id)
+        except Exception as exc:  # noqa: BLE001
+            return f"structured output failed: {exc}"
+        return None if accepted else f"structured output failed: token {token_id} rejected"
+
+    def _fail(self, request: Request, error: str) -> RequestOutput:
+        """Finish one request with finish_reason "error"; the rest of the batch goes on."""
+        logger.warning("request %s failed: %s", request.request_id, error)
+        request.status = RequestStatus.FINISHED_ERROR
+        request.error = error
+        output = RequestOutput.from_request(request, [])
+        self._release(request)
+        return output
+
+    def _release(self, request: Request) -> None:
+        self.scheduler.finish(request)
+        self._generators.pop(request.request_id, None)
+        request.grammar = None
+        request.utf8_state = None
 
     def abort(self, request_id: str) -> None:
         self.scheduler.abort(request_id)

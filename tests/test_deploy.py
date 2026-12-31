@@ -130,7 +130,8 @@ def test_gpu_image_has_what_the_paged_kernel_build_needs():
     assert re.search(r"^ARG BASE=nvidia/cuda:13\.2\.\d+-devel-", dockerfile, flags=re.MULTILINE)
     for package in ("g++", "python3-dev"):
         assert package in dockerfile
-    assert '".[serving,cuda,dev]"' in dockerfile  # cuda extra brings ninja
+    # cuda brings ninja; structured (xgrammar) is named, not left to dev to pull in.
+    assert '".[serving,structured,cuda,dev]"' in dockerfile
     assert "TORCH_VERSION=2.16.0" in dockerfile
 
 

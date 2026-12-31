@@ -15,6 +15,7 @@ import torch
 from torch import nn
 
 from mini_vllm.request import SamplingParams
+from mini_vllm.structured import apply_token_mask
 
 
 def apply_top_k(logits: torch.Tensor, top_k: torch.Tensor) -> torch.Tensor:
@@ -52,8 +53,15 @@ class Sampler(nn.Module):
         logits: torch.Tensor,
         params: list[SamplingParams],
         generators: list[torch.Generator | None] | None = None,
+        token_mask: tuple[list[int], torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """logits: (N, vocab_size) -> token ids: (N,)."""
+        """logits: (N, vocab_size) -> token ids: (N,).
+
+        ``token_mask`` is (rows, bitmask): host-side row indices of the constrained
+        requests and their (len(rows), ceil(vocab / 32)) int32 bitmask on the host. It is
+        applied to the raw logits, before temperature, top-k, top-p and the greedy argmax,
+        so no filter can keep only disallowed tokens.
+        """
         if logits.shape[0] != len(params):
             raise ValueError(f"got {logits.shape[0]} rows of logits for {len(params)} requests")
         generators = generators or [None] * len(params)
@@ -62,6 +70,12 @@ class Sampler(nn.Module):
 
         def col(values, dtype):
             return torch.tensor(values, dtype=dtype, device=device)
+
+        if token_mask is not None:
+            rows, bitmask = token_mask
+            logits = apply_token_mask(
+                logits, col(rows, torch.long), bitmask.to(device, non_blocking=True)
+            )
 
         # Every fast-path decision is made from `params`, which is already host-side
         # Python. Deriving them from the logits instead would mean a `bool(tensor.all())`

@@ -224,6 +224,10 @@ bf16 isn't batch-invariant. On an L4, `test_accelerator_batch_invariance` fails 
 
 The cuDNN backend's greedy test is relaxed; the default backend's exact-match tests are not. cuDNN's tokens matched the default backend's except at one near tie per dtype, after the model had already ended its answer: fp32 separated the two candidates by 0.0012 (fp16) and 0.009 (bf16), while every backend's error on that difference, the default's included, reached 0.043 and 0.25 (L4, `bench/compare_backends.py`). The default backend sat on an exact tie both times, so exact matching tested which way a tie broke. The test now requires the tokens to match up to the first split, and at the split both picks to be in both backends' top two and within 0.0625 (fp16) or 0.25 (bf16) of each other. A second test feeds every backend the same tokens and requires cuDNN's largest logit error against fp32 to be at most 1.2x the default backend's: on the L4 it was 0.2072 against 0.1760 in fp16 (1.18x, close to the limit) and 2.9518 for both in bf16.
 
+## Structured output
+
+`response_format` (`json_object` or `json_schema`) constrains generation to JSON with xgrammar (`pip install 'mini-vllm[structured]'`). Each constrained request's matcher fills a token bitmask on the host. The sampler applies it to the raw logits, before temperature, top-k and top-p, and the request finishes when the grammar does. Unconstrained requests in the same batch are untouched. Schema keywords that xgrammar 0.2.9 compiles but does not enforce are refused with a 400, not silently ignored. A UTF-8 guard ANDed into each mask keeps the output strict RFC 3629 UTF-8 with no raw control characters, which xgrammar alone does not. Details, the supported keywords and the limitations: [docs/structured-output.md](docs/structured-output.md).
+
 ## Limitations and roadmap
 
 Not implemented yet:
