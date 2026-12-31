@@ -10,6 +10,14 @@ HTTP server's extra overhead is measured by running the server with
 ``--measure-gpu-idle`` under bench/loadgen.py, which reports ``server_gpu_idle_frac``.
 
     python bench/gpu_idle.py --dtype float16 --cuda-graphs --out results/gpu_idle
+
+Decision rule (fixed before the L4 results were seen): the gate is decided by the
+paged backend, in this script, at concurrency 8 and at 32, on the L4 in float16 with
+CUDA graphs. At each of the two, take the median idle fraction over the trials. Build
+overlap scheduling only if both medians are at least 10% (GATE_IDLE_FRACTION). If one
+passes and the other doesn't, the gate does not pass. Concurrency 1, the default
+backend, and the server runs under loadgen (which shares the VM's CPUs with the server)
+are supporting evidence only, reported but not deciding.
 """
 
 from __future__ import annotations
