@@ -144,6 +144,7 @@ with `mini_vllm_`.
 | `grammar_cache_{hits,misses,evictions}_total`, `grammar_cache_entries` | counter, gauge | compiled `response_format` grammars |
 | `grammar_compile_seconds` | histogram | compiling one grammar |
 | `token_mask_fill_seconds` | histogram | host time filling token masks, per step with constrained requests |
+| `gpu_{busy,idle,sampling,no_work}_seconds_total`, `gpu_idle_gaps_total`, `gpu_{unconstrained,constrained}_steps_total` | counter | only with `--measure-gpu-idle`: GPU stream time of unconstrained steps (sampling included), and the empty-stream gaps between them while work was pending. Gaps with no work pending are counted separately and are not idle. See `mini_vllm/idle.py`. |
 
 The gauges and engine counters are read from `LLMEngine.stats()` only when Prometheus
 scrapes, so they add nothing to the step loop. A prefill chunk that samples no token

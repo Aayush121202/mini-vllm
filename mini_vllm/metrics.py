@@ -78,6 +78,22 @@ class _EngineCollector:
             )
         yield GaugeMetricFamily(f"{PREFIX}_grammar_cache_entries", "Compiled grammars cached",
                                 value=len(cache) if cache is not None else 0)
+        meter = m.engine.idle_meter
+        if meter is not None:
+            t = meter.totals_so_far  # what poll() has resolved; never waits on the GPU
+            for name, value, help_text in (
+                ("gpu_busy_seconds", t.busy_s, ("GPU stream time of unconstrained steps, "
+                                                 "sampling included")),
+                ("gpu_sampling_seconds", t.sampling_s, "Part of gpu_busy after the forward"),
+                ("gpu_idle_seconds", t.idle_s, ("GPU stream empty between two "
+                                                 "unconstrained steps while work was pending")),
+                ("gpu_idle_gaps", t.idle_gaps, "Gaps counted in gpu_idle_seconds"),
+                ("gpu_no_work_seconds", t.no_work_s, "GPU empty with no work pending; not idle"),
+                ("gpu_unconstrained_steps", t.steps, "Steps counted in gpu_busy_seconds"),
+                ("gpu_constrained_steps", t.constrained_steps, ("Steps excluded: they ran "
+                                                               "a response_format request")),
+            ):
+                yield CounterMetricFamily(f"{PREFIX}_{name}", help_text, value=value)
         yield GaugeMetricFamily(f"{PREFIX}_ready", "1 once warm-up has finished", value=m.ready)
         warm = GaugeMetricFamily(f"{PREFIX}_warm_up", "What warm-up did", labels=["what"])
         for key, value in m.warm_up.items():

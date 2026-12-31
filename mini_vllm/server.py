@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field
 from mini_vllm.cuda_graphs import batch_bucket, context_bucket
 from mini_vllm.detokenizer import IncrementalDetokenizer
 from mini_vllm.engine import LLMEngine
+from mini_vllm.idle import GpuIdleMeter
 from mini_vllm.metrics import ServerMetrics
 from mini_vllm.request import SamplingParams
 from mini_vllm.structured import (
@@ -183,9 +184,11 @@ class AsyncEngine:
     """
 
     def __init__(
-        self, engine: LLMEngine, metrics: ServerMetrics | None = None, *, warm_up: bool = True
+        self, engine: LLMEngine, metrics: ServerMetrics | None = None, *, warm_up: bool = True,
+        measure_gpu_idle: bool = False,
     ) -> None:
         self.engine = engine
+        self.measure_gpu_idle = measure_gpu_idle
         self.metrics = metrics or ServerMetrics(engine)
         self.warm_up = warm_up
         self.ready = False
@@ -270,10 +273,14 @@ class AsyncEngine:
         else:
             self.metrics.mark_ready({})
             self.ready = True
+        if self.measure_gpu_idle:  # after warm-up, so its steps are not counted
+            self.engine.idle_meter = GpuIdleMeter(self.engine.runner.device)
         while True:
             self._apply_commands()
             if self._gpu_events:
                 self._observe_gpu_steps()
+            if self.engine.idle_meter is not None:
+                self.engine.idle_meter.poll()  # never blocks: only steps the GPU passed
             if not self.engine.has_unfinished_requests():
                 await asyncio.sleep(IDLE_POLL_SECONDS)
                 continue
@@ -390,11 +397,14 @@ def build_app(
     *,
     warm_up: bool = True,
     max_waiting: int | None = None,
+    measure_gpu_idle: bool = False,
 ) -> FastAPI:
     """``max_waiting``: refuse new requests with 429 once this many are waiting for
-    admission, rather than let queueing delay grow without bound. None means never."""
+    admission, rather than let queueing delay grow without bound. None means never.
+    ``measure_gpu_idle``: export GPU idle time between steps (mini_vllm.idle)."""
     metrics = ServerMetrics(engine)
-    async_engine = AsyncEngine(engine, metrics, warm_up=warm_up)
+    async_engine = AsyncEngine(engine, metrics, warm_up=warm_up,
+                               measure_gpu_idle=measure_gpu_idle)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -605,6 +615,11 @@ def main() -> None:
         "--max-schema-bytes", type=int, default=DEFAULT_MAX_SCHEMA_BYTES,
         help="400 for a response_format schema larger than this, compacted",
     )
+    parser.add_argument(
+        "--measure-gpu-idle", action="store_true",
+        help="export GPU idle time between steps while work is pending (the overlap "
+        "scheduling gate; see mini_vllm/idle.py)",
+    )
     parser.add_argument("--log-level", default="info")
     args = parser.parse_args()
     logging.basicConfig(
@@ -630,7 +645,8 @@ def main() -> None:
     )
     engine.get_tokenizer()  # load before serving so the first request is not slow
     print(repr(engine.runner))
-    app = build_app(engine, args.model, warm_up=args.warm_up, max_waiting=args.max_waiting)
+    app = build_app(engine, args.model, warm_up=args.warm_up, max_waiting=args.max_waiting,
+                    measure_gpu_idle=args.measure_gpu_idle)
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
 
 

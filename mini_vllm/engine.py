@@ -19,6 +19,7 @@ import torch
 from mini_vllm.cache import PagedKVCache, build_attn_metadata
 from mini_vllm.config import ModelConfig, parse_dtype
 from mini_vllm.cuda_graphs import DecodeGraphs
+from mini_vllm.idle import GpuIdleMeter
 from mini_vllm.model import build_model, resolve_model_path, set_attention_backend
 from mini_vllm.request import Request, RequestOutput, RequestStatus, SamplingParams
 from mini_vllm.sampler import Sampler
@@ -204,6 +205,8 @@ class LLMEngine:
         # step with constrained requests; and seconds per grammar compile.
         self.on_mask_fill: Callable[[float], None] | None = None
         self.on_grammar_compile: Callable[[float], None] | None = None
+        # GPU idle time between steps (mini_vllm.idle), measured only when attached.
+        self.idle_meter: GpuIdleMeter | None = None
 
     # -- contract -----------------------------------------------------------------
 
@@ -257,6 +260,13 @@ class LLMEngine:
 
         Returns no output for a chunk that leaves part of the prompt still to run.
         """
+        outputs = self._step()
+        if self.idle_meter is not None:
+            self.idle_meter.boundary(self.has_unfinished_requests())
+        return outputs
+
+    def _step(self) -> list[RequestOutput]:
+        meter = self.idle_meter
         scheduled = self.scheduler.schedule()
         if not scheduled:
             return []
@@ -280,11 +290,17 @@ class LLMEngine:
             for r, start, tokens in zip(requests, starts, batch)
         ]
 
+        if meter is not None:
+            meter.launch()  # the step's first GPU work follows
         logits = self.runner.execute(batch, starts, tables)[:, -1, :]
+        if meter is not None:
+            meter.forward()
         for request, tokens in zip(requests, batch):
             request.num_computed_tokens += len(tokens)
         if scheduled.is_prefill:
             if requests[0].num_uncomputed_tokens > 0:
+                if meter is not None:
+                    meter.done(constrained=requests[0].grammar is not None)
                 return []  # more chunks to come, so there is nothing to sample yet
             self.scheduler.register_prefix(requests[0])
 
@@ -299,6 +315,9 @@ class LLMEngine:
             [self._generators.get(r.request_id) for r in requests],
             token_mask=token_mask,
         )
+        if meter is not None:
+            # Before the sampled ids come back to the host: that sync opens the gap.
+            meter.done(constrained=any(r.grammar is not None for r in requests))
 
         outputs = []
         for i, (request, token_id) in enumerate(zip(requests, sampled.tolist())):

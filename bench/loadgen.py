@@ -439,6 +439,16 @@ def summarise(results: list[Result], elapsed: float, server: dict,
         "server_prefix_hits": server.get("mini_vllm_prefix_cache_hits_total", 0),
         "server_cached_prompt_tokens": server.get("mini_vllm_cached_prompt_tokens_total", 0),
     }
+    if "mini_vllm_gpu_busy_seconds_total" in server:  # server run with --measure-gpu-idle
+        busy = server["mini_vllm_gpu_busy_seconds_total"]
+        idle = server["mini_vllm_gpu_idle_seconds_total"]
+        summary.update({
+            "server_gpu_busy_s": busy, "server_gpu_idle_s": idle,
+            "server_gpu_sampling_s": server["mini_vllm_gpu_sampling_seconds_total"],
+            "server_gpu_no_work_s": server["mini_vllm_gpu_no_work_seconds_total"],
+            "server_gpu_constrained_steps": server["mini_vllm_gpu_constrained_steps_total"],
+            "server_gpu_idle_frac": idle / (busy + idle) if busy + idle else float("nan"),
+        })
     if slo_ttft is not None or slo_itl is not None:
         summary["meets_slo_at_p99"] = (
             (slo_ttft is None or summary["ttft_p99_ms"] <= slo_ttft * 1000)
