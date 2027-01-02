@@ -304,10 +304,9 @@ class LLMEngine:
                 return []  # more chunks to come, so there is nothing to sample yet
             self.scheduler.register_prefix(requests[0])
 
-        # Filled after the forward is queued, which was meant to hide the fill behind it.
-        # On the L4 it does not appear to be hidden: the step grows by about the fill
-        # time (NOTES.md, 2026-12-31; not profiled). A failure here is that request's
-        # alone (see _fail).
+        # Filled after the forward is queued, so the fill is hidden behind it (profiled on
+        # the L4: NOTES.md, 2027-01-02). Nothing before the sampler may block on the GPU.
+        # A failure here is that request's alone (see _fail).
         failed: dict[int, str] = {}
         token_mask = self._fill_token_masks(requests, failed)
 
