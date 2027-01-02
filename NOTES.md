@@ -578,6 +578,9 @@ The server always runs grammar + guard.
   overlap it. But the extra step time is about the host fill time at every batch size
   (+0.86 ms against 0.88 ms of fill, default at batch 32, grammar only), which would
   not happen if it overlapped.
+  **Corrected 2027-01-02:** a profile showed the fill *is* hidden. The cost came from the
+  sampler: a blocking index upload, then a heavy mask step on an idle GPU. See the
+  2027-01-02 section.
 
 ### Step 4a: GPU idle time, and the gate
 
@@ -637,6 +640,89 @@ hide, may be somewhat larger. To reach 10% at concurrency 32 would take about 0.
 more per step. That part was not measured: it would need a mark just before the forward
 launches.
 
+## 2027-01-02: why a constrained step cost more, and the fix (`251d768`)
+
+The 2026-12-31 note guessed that the mask fill was not hidden behind the forward pass.
+A profile showed that was wrong: **the fill is hidden.** The cost came after the forward,
+from two things in the sampler.
+
+One VM: NVIDIA L4, float16, CUDA graphs, torch 2.16.0+cu132, nvcc 13.2, xgrammar 0.2.9
+(read from the installed package's metadata on the VM), 4 vCPUs. Main (`d79249b`) and
+the branch (`251d768`) ran from two checkouts. Each run recorded which `structured.py`
+it imported. Before it was measured, the branch passed `pytest -m "not slow"
+tests/test_structured_output.py tests/test_sampler.py tests/test_engine.py
+tests/test_structured_overhead.py tests/test_cuda_graphs.py` on the GPU: 208 passed.
+
+### The profile
+
+```bash
+python bench/profile_structured.py --dtype float16 --cuda-graphs --backends default paged \
+  --batch-sizes 8 32 --trace
+```
+
+This splits each decode step with CUDA events and host timers, wrapping the engine's
+pieces without changing them. It decodes 64 tokens, every request constrained, with
+medians over the decode steps. Main, batch 32:
+
+| | default | paged |
+|---|---:|---:|
+| host mask fill | 1.24 ms | 1.25 ms |
+| steps where the forward was still running on the GPU when the fill ended | 100% | 100% |
+| fill time not hidden behind the forward | 0.002 ms | 0.002 ms |
+| host time in the sampler | 6.47 ms | 5.54 ms |
+| GPU span of the mask step | 0.77 ms | 0.80 ms |
+| accept + UTF-8 guard advance (host, after the ids come back) | 0.32 ms | 0.33 ms |
+
+At batch 8, the fill was also hidden on every step (0.38 ms of fill, 0.002 ms not
+hidden).
+
+- **The sampler waited for the whole forward.** It uploaded the constrained row indices
+  with `torch.tensor(rows, device=cuda)`, a copy from pageable memory that synchronises
+  the stream. The host sat in the sampler for about 6 ms, the forward pass, before it
+  could launch the mask.
+- **The mask step then ran on an idle GPU and was heavy:** about 0.4 ms at batch 8 and
+  0.8 ms at batch 32. It unpacked 32 × 151,936 bits through int32 intermediates about
+  32× the bitmask's size, then gathered and scattered the fp32 logits.
+- **The rest is serial host work after the sync:** xgrammar's accept plus the guard's
+  advance, about 0.33 ms at batch 32.
+
+### The fix
+
+- The sampler uploads the row indices from pinned memory without blocking. When every
+  row is constrained, in order, it passes no indices at all.
+- `apply_token_mask` unpacks through a 256 × 8 lookup table, one gather per byte, and
+  skips the gather and scatter when every row is constrained.
+- The output is exactly that of the old code: tested on random masks, on CPU and on
+  the L4.
+
+With the fix, the sampler's host time is 0.40-0.45 ms and the mask step's GPU span
+0.03 ms (batch 8) and 0.11 ms (batch 32).
+
+### Re-measured on the same VM
+
+```bash
+python bench/structured_overhead.py --dtype float16 --cuda-graphs --backends default paged \
+  --batch-sizes 8 32 --trials 2
+```
+
+This ran four times, in the order main, branch, branch, main. The table gives the median
+of the 4 trials per version. Grammar + guard (what the server runs) against
+unconstrained:
+
+| backend | batch | unconstrained, main / branch | constrained, main | constrained, branch | cost, main → branch |
+|---|---:|---|---:|---:|---|
+| default | 8 | 6.61 / 6.59 ms | 7.13 | 6.79 | +8.0% → +3.0% |
+| default | 32 | 8.60 / 8.60 | 9.66 | 9.03 | +12.3% → +5.0% |
+| paged | 8 | 6.38 / 6.39 | 6.96 | 6.58 | +8.9% → +3.0% |
+| paged | 32 | 7.03 / 7.03 | 8.19 | 7.52 | +16.5% → +6.9% |
+
+- **The fix cuts the cost of structured output by about 60% at every point measured.**
+  The versions' trial ranges do not overlap in any constrained row. For example,
+  default at batch 32: main 9.57-9.83 ms against the branch's 9.03-9.07 ms.
+- Unconstrained steps are unchanged: the medians are within 0.02 ms, inside the spread.
+- **What is left at batch 32 (about 0.43-0.49 ms)** is mostly the serial accept and
+  guard advance (0.33 ms), plus the smaller mask step (0.11 ms).
+
 ## What a custom paged-attention kernel could still save
 
 From the 2026-12-26 profiles. The floor is reading K and V once at the L4's rated
@@ -684,7 +770,7 @@ Run 3: NVIDIA L4, torch 2.16.0+cu132, cuDNN 92801, nvcc 13.2 (V13.2.86), built w
 
 ## GCP spend
 
-21 runs, 381.8 VM-minutes in total by the Compute audit log, about $5.65 at $0.887/h
+22 runs, 405.3 VM-minutes in total by the Compute audit log, about $5.99 at $0.887/h
 (L4 $0.691/h, 4 vCPU, 16 GB RAM, 100 GB disk, asia-southeast1 list prices). The two
 cuDNN diagnosis runs took 6.5 and 6.7 minutes and the final cuDNN suite run 9.7. The
 three kernel correctness runs took 11.2, 7.0 and 12.9 (about $0.46), and the paged
@@ -695,4 +781,4 @@ minutes ($0.20), before any test or benchmark. The check ran `python -c` from th
 branch's directory, which Python searches before `PYTHONPATH`, so both checkouts appeared
 to import the branch. The check was fixed to launch the way the benchmark does,
 reproduced on the Mac first, and the rerun took 39.7 ($0.59). Structured output and
-the idle gate: 20.9 ($0.31).
+the idle gate: 20.9 ($0.31). The mask-apply profile and fix: 23.5 ($0.35).

@@ -21,11 +21,12 @@
    grammar the output so far has reached.
 3. **Mask.** At each step that samples, the engine asks every constrained request's
    matcher for its allowed next tokens: one bit per vocab id in an int32 row of a reused
-   host buffer. On CUDA this runs after the forward pass is queued, which was meant to
-   hide it behind the forward. On the L4 it does not appear to be hidden: see *Measured
-   cost* below. Each row is then AND-ed with the **UTF-8 guard** (below).
+   host buffer. On CUDA this runs after the forward pass is queued, so it is hidden
+   behind the forward. The L4 profile found the fill hidden on every step. Each row is then AND-ed with the **UTF-8 guard** (below).
    Unconstrained requests in the same batch get no row.
-4. **Sample.** The sampler uploads those rows in one non-blocking copy and sets every
+4. **Sample.** The sampler uploads those rows, and the row indices, in non-blocking
+   copies from pinned memory. A blocking upload would make the host wait for the whole
+   forward first. It then sets every
    disallowed logit to -inf **before** temperature, top-k, top-p or the greedy argmax.
    Masking after top-k could leave only disallowed tokens. Nothing reads a device value
    on the host.
@@ -96,25 +97,25 @@ Measured on the tests' random-weight model (CPU, float32, 24 seeds per schema):
 
 ## Measured cost
 
-NVIDIA L4, float16, CUDA graphs, every request in the batch constrained, from
+NVIDIA L4, float16, CUDA graphs, every request in the batch constrained. The command is
 `python bench/structured_overhead.py --dtype float16 --cuda-graphs --backends default paged
---batch-sizes 1 8 32 --trials 3`. Median host step time over 3 trials, grammar + guard
-against unconstrained:
+--batch-sizes 8 32 --trials 2`, run 4 times (main, branch, branch, main). The table gives
+the median host step time, grammar + guard against unconstrained:
 
 | batch | default | paged |
 |---:|---|---|
-| 1 | 5.98 → 6.32 ms | 6.03 → 6.40 ms |
-| 8 | 6.60 → 7.13 ms | 6.42 → 6.94 ms |
-| 32 | 8.64 → 9.67 ms (+12%) | 7.13 → 8.28 ms (+16%) |
+| 8 | 6.59 → 6.79 ms (+3.0%) | 6.39 → 6.58 ms (+3.0%) |
+| 32 | 8.60 → 9.03 ms (+5.0%) | 7.03 → 7.52 ms (+6.9%) |
 
-- Of the cost at batch 32, the guard is 0.17 ms (default) and 0.22 ms (paged).
-- The host mask fill at batch 32 is 0.88 ms for the grammar alone, 1.29 ms with the
-  guard.
-- **Open, not profiled:** the step grows by about the fill time, so the fill does not
-  appear to be hidden behind the forward pass, although it runs after the forward is
-  queued.
+- Before the mask-apply fix (`251d768`) these costs were +8.0 to +8.9% at batch 8 and
+  +12.3% (default) / +16.5% (paged) at batch 32.
+- The cause: the sampler's row-index upload blocked until the forward pass finished,
+  and then a heavy unpack ran on an idle GPU.
+- What remains at batch 32 is mostly serial host work after the sampled ids return:
+  xgrammar's accept and the guard's advance, about 0.33 ms.
 
-Full table: NOTES.md, 2026-12-31.
+Profile and tables: NOTES.md, 2027-01-02. `bench/profile_structured.py` splits a
+constrained step with CUDA events.
 
 ## The grammar cache
 
