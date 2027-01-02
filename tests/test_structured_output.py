@@ -411,6 +411,68 @@ def test_apply_mask_matches_xgrammar():
     assert torch.equal(ours[[1, 3]], logits[[1, 3]])  # unconstrained rows untouched
 
 
+def _reference_apply(logits, rows, bitmask):
+    """The first implementation (shift and AND over int32), kept as the reference."""
+    vocab = logits.shape[-1]
+    shifts = torch.arange(32, device=logits.device, dtype=torch.int32)
+    bits = ((bitmask.unsqueeze(-1) >> shifts) & 1).bool().reshape(bitmask.shape[0], -1)
+    allowed = torch.zeros(bitmask.shape[0], vocab, dtype=torch.bool, device=logits.device)
+    width = min(vocab, bits.shape[1])
+    allowed[:, :width] = bits[:, :width]
+    masked = logits.index_select(0, rows).masked_fill(~allowed, float("-inf"))
+    return logits.index_put((rows,), masked)
+
+
+DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("vocab,words", [(MODEL_VOCAB, -(-MODEL_VOCAB // 32)), (151936, 4748),
+                                         (100, 2), (70, 3)])  # 70: bitmask wider than vocab
+@pytest.mark.parametrize("rows", [None, [1], [0, 2, 3], [3, 0]])
+def test_apply_mask_is_exactly_the_reference(device, vocab, words, rows):
+    g = torch.Generator().manual_seed(vocab + len(rows or []))
+    n = 4
+    logits = torch.randn(n, vocab, generator=g).to(device)
+    k = n if rows is None else len(rows)
+    bitmask = torch.randint(-(2**31), 2**31 - 1, (k, words), generator=g,
+                            dtype=torch.int64).to(torch.int32)
+    bitmask[0] = -1  # all allowed
+    if k > 1:
+        bitmask[1] = 0  # all disallowed
+    bitmask = bitmask.to(device)
+    index = None if rows is None else torch.tensor(rows, device=device)
+    ref_rows = torch.arange(n, device=device) if rows is None else index
+    ours = apply_token_mask(logits, index, bitmask)
+    assert torch.equal(ours, _reference_apply(logits, ref_rows, bitmask))
+    if words * 32 < vocab:  # constrained rows only: the others are untouched
+        assert bool(torch.isinf(ours[ref_rows, words * 32:]).all())
+
+
+def test_apply_mask_treats_ids_past_the_bitmask_as_disallowed():
+    logits = torch.zeros(1, 40)
+    out = apply_token_mask(logits, None, torch.full((1, 1), -1, dtype=torch.int32))
+    assert bool(torch.isfinite(out[0, :32]).all()) and bool(torch.isinf(out[0, 32:]).all())
+
+
+def test_sampler_skips_gather_when_every_row_is_constrained(monkeypatch):
+    from mini_vllm import sampler as sampler_mod
+
+    seen = []
+    real = sampler_mod.apply_token_mask
+
+    def spy(logits, rows, bitmask):
+        seen.append(None if rows is None else rows.tolist())
+        return real(logits, rows, bitmask)
+
+    monkeypatch.setattr(sampler_mod, "apply_token_mask", spy)
+    logits = torch.randn(3, MODEL_VOCAB)
+    full = torch.full((3, -(-MODEL_VOCAB // 32)), -1, dtype=torch.int32)
+    Sampler()(logits, [SamplingParams()] * 3, token_mask=([0, 1, 2], full))
+    Sampler()(logits, [SamplingParams()] * 3, token_mask=([0, 2], full[:2]))
+    assert seen == [None, [0, 2]]
+
+
 # --------------------------------------------------------------- sampler order
 
 

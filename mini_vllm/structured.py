@@ -428,15 +428,41 @@ def pack_bits(allowed: torch.Tensor) -> torch.Tensor:
     return torch.where(packed >= 2**31, packed - 2**32, packed).to(torch.int32)
 
 
-def apply_token_mask(logits: torch.Tensor, rows: torch.Tensor, bitmask: torch.Tensor) -> torch.Tensor:
-    """Set disallowed logits to -inf. rows: (k,) row indices; bitmask: (k, words) int32 on
-    the logits' device, bit j of word w allowing token 32 * w + j. Ids past the bitmask
-    (if the logits are wider) count as disallowed. Never reads a value on the host."""
-    vocab = logits.shape[-1]
-    shifts = torch.arange(32, device=logits.device, dtype=torch.int32)
-    bits = ((bitmask.unsqueeze(-1) >> shifts) & 1).bool().reshape(bitmask.shape[0], -1)
-    allowed = torch.zeros(bitmask.shape[0], vocab, dtype=torch.bool, device=logits.device)
-    width = min(vocab, bits.shape[1])
-    allowed[:, :width] = bits[:, :width]
-    masked = logits.index_select(0, rows).masked_fill(~allowed, float("-inf"))
+# _BLOCKED[v, i]: bit i of byte v is 0, i.e. that token is disallowed. One lookup per
+# byte unpacks 8 tokens, instead of shift and AND over int32 copies 32x the bitmask.
+_BLOCKED = torch.tensor([[not (v >> i) & 1 for i in range(8)] for v in range(256)])
+_BLOCKED_ON: dict[torch.device, torch.Tensor] = {}
+
+
+def _blocked_table(device: torch.device) -> torch.Tensor:
+    table = _BLOCKED_ON.get(device)
+    if table is None:
+        table = _BLOCKED_ON[device] = _BLOCKED.to(device)
+    return table
+
+
+def apply_token_mask(
+    logits: torch.Tensor, rows: torch.Tensor | None, bitmask: torch.Tensor
+) -> torch.Tensor:
+    """Set disallowed logits to -inf.
+
+    ``rows``: (k,) indices of the constrained rows on the logits' device, or None when
+    every row is constrained, in order (the bitmask then has one row per logits row).
+    ``bitmask``: (k, words) int32 on the logits' device, bit j of word w allowing token
+    32 * w + j. Ids past the bitmask (if the logits are wider) count as disallowed.
+    Never reads a value on the host.
+    """
+    k, vocab = bitmask.shape[0], logits.shape[-1]
+    # Little-endian bytes of each word: byte b of word w holds tokens 32w + 8b ... + 7.
+    as_bytes = bitmask.contiguous().view(torch.uint8).reshape(-1).to(torch.int32)
+    blocked = _blocked_table(logits.device).index_select(0, as_bytes).reshape(k, -1)
+    width = blocked.shape[1]
+    if width >= vocab:
+        blocked = blocked[:, :vocab]
+    else:
+        pad = torch.ones(k, vocab - width, dtype=torch.bool, device=logits.device)
+        blocked = torch.cat([blocked, pad], dim=1)
+    if rows is None:
+        return logits.masked_fill(blocked, float("-inf"))
+    masked = logits.index_select(0, rows).masked_fill(blocked, float("-inf"))
     return logits.index_put((rows,), masked)

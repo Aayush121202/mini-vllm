@@ -73,9 +73,15 @@ class Sampler(nn.Module):
 
         if token_mask is not None:
             rows, bitmask = token_mask
-            logits = apply_token_mask(
-                logits, col(rows, torch.long), bitmask.to(device, non_blocking=True)
-            )
+            if list(rows) == list(range(logits.shape[0])):
+                index = None  # every row constrained, in order: no gather or scatter
+            else:
+                # Pinned and non-blocking: a pageable upload would make the host wait for
+                # the whole forward pass before it could launch the mask kernels.
+                pin = device.type == "cuda"
+                index = torch.tensor(rows, dtype=torch.long, pin_memory=pin).to(
+                    device, non_blocking=pin)
+            logits = apply_token_mask(logits, index, bitmask.to(device, non_blocking=True))
 
         # Every fast-path decision is made from `params`, which is already host-side
         # Python. Deriving them from the logits instead would mean a `bool(tensor.all())`
