@@ -75,10 +75,11 @@ def run_greedy(model: str, dtype: str, graphs: bool, backend: str, device: str =
     sampler = engine.sampler
     logits_log: dict[str, list[torch.Tensor]] = {rid: [] for rid in prompts}
 
-    def recording_sampler(logits, params, gens):
+    def recording_sampler(logits, params, gens, **kwargs):
+        # kwargs: whatever else the engine passes (token_mask, for structured output).
         for r, row in zip(scheduled_ref["s"].requests, logits):
             logits_log[r.request_id].append(row.float().cpu())
-        return sampler(logits, params, gens)
+        return sampler(logits, params, gens, **kwargs)
 
     engine.scheduler.schedule = recording_schedule
     engine.sampler = recording_sampler

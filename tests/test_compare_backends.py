@@ -45,3 +45,37 @@ def test_analyse_reports_the_gaps_at_the_first_split():
     assert abs(eb["max_abs_err_before"] - 0.5) < 1e-6
     assert abs(eb["cand_gap_err_at_t"] - 0.03) < 1e-6
     assert d["at_step"]["a"]["max_abs_err_before"] == 0.0
+
+
+def test_run_greedy_passes_the_engines_sampler_arguments_through(tmp_path, monkeypatch):
+    """The recording sampler must take every argument the engine gives the sampler.
+
+    The real-model comparisons using run_greedy are CUDA-only, so this runs it on CPU with
+    a tiny random model: it failed once the engine began passing token_mask.
+    """
+    import json
+
+    from safetensors.torch import save_file
+
+    from mini_vllm.config import ModelConfig
+    from mini_vllm.model import Qwen2ForCausalLM
+
+    config = {
+        "architectures": ["Qwen2ForCausalLM"], "hidden_size": 16, "num_hidden_layers": 1,
+        "num_attention_heads": 2, "num_key_value_heads": 1, "intermediate_size": 32,
+        "vocab_size": 64, "max_position_embeddings": 128, "tie_word_embeddings": False,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    save_file(Qwen2ForCausalLM(ModelConfig.from_json(tmp_path)).state_dict(),
+              tmp_path / "model.safetensors")
+
+    class Engine(cb.LLMEngine):
+        def encode(self, text, chat=True):
+            return [ord(c) % 64 for c in text]
+
+    monkeypatch.setattr(cb, "LLMEngine", Engine)
+    prompts, tokens, logits = cb.run_greedy(
+        str(tmp_path), "float32", False, "default", device="cpu", prompts=["abc", "de"],
+        max_tokens=[3, 2], chat=False, engine_kwargs={"num_blocks": 16, "block_size": 4})
+    assert [len(tokens[r]) for r in prompts] == [3, 2]
+    assert [len(logits[r]) for r in prompts] == [3, 2]
