@@ -22,6 +22,13 @@ def client(model_path):
     engine = LLMEngine(model_path, device="cpu", dtype="float32", num_blocks=128)
     engine.get_tokenizer()
     with TestClient(build_app(engine, MODEL_NAME)) as client:
+        # As any real client does: until /ready, the start-up warm-up owns the engine, and
+        # its requests and blocks would show up in whatever a test measures.
+        deadline = time.time() + 300
+        while client.get("/ready").status_code != 200:
+            assert time.time() < deadline, "the server never became ready"
+            time.sleep(0.05)
+        client.engine = engine
         yield client
 
 
@@ -96,32 +103,57 @@ def test_concurrent_requests_are_batched(client):
     assert all(r.json()["choices"][0]["message"]["content"].strip() for r in responses)
 
 
-def disconnect_midway(client, prompt: str) -> dict:
+def disconnect_midway(client, prompt: str, chunks: int = 3) -> dict:
+    """Stream, hang up once ``chunks`` content chunks have arrived, wait for the abort."""
     body = chat_body(prompt, max_tokens=256, stream=True)
+    got = 0
     with client.stream("POST", "/v1/chat/completions", json=body) as response:
-        for _ in zip(range(2), response.iter_lines()):
-            pass  # read a couple of chunks, then bail out of the context manager
+        for line in response.iter_lines():
+            if line.startswith("data: {") and json.loads(line[len("data: "):])[
+                    "choices"][0]["delta"].get("content"):
+                got += 1
+                if got == chunks:
+                    break  # leaving the context manager closes the connection
+    assert got == chunks, "the stream ended before the client could hang up"
 
     deadline = time.time() + 5
     while client.get("/stats").json()["running"] and time.time() < deadline:
-        pass
+        time.sleep(0.01)
     return client.get("/stats").json()
 
 
+def block_owners(engine) -> tuple[int, int]:
+    """(blocks the prefix cache holds, blocks live requests hold)."""
+    scheduler = engine.scheduler
+    cached = set(scheduler.prefix_cache.blocks.values())
+    held = {b for table in scheduler.block_tables.values() for b in table}
+    return len(cached), len(held)
+
+
 def test_disconnecting_mid_stream_frees_the_slot(client):
-    """A client that hangs up should stop costing compute immediately, not keep a batch
-    slot until max_tokens.
+    """A client that hangs up mid-stream should stop costing compute at once, and give
+    back every block its request held.
 
-    Blocks retained afterwards are the prefix cache's, not a leak -- it deliberately
-    holds a reference so the next request with that prefix can reuse it. The invariant
-    that actually matters is that the request's own blocks come back, so repeating the
-    same disconnect does not grow the pool.
+    Blocks still in use afterwards must all be the prefix cache's: it keeps a reference
+    to the prompt's full blocks on purpose, so the next request with that prompt reuses
+    them. So after each disconnect no block is held by a request, blocks_used is exactly
+    the cached blocks, and repeating the disconnect never grows it.
     """
-    first = disconnect_midway(client, "Write a long story about a lighthouse.")
-    assert first["running"] == 0 and first["waiting"] == 0
-
-    second = disconnect_midway(client, "Write a long story about a lighthouse.")
-    assert second["blocks_used"] == first["blocks_used"], "blocks leaked across disconnects"
+    prompt = "Write a long story about a lighthouse."
+    before = client.get("/stats").json()["total_output_tokens"]
+    used = []
+    for _ in range(10):
+        stats = disconnect_midway(client, prompt)
+        assert stats["running"] == 0 and stats["waiting"] == 0
+        cached, held = block_owners(client.engine)
+        assert held == 0, f"{held} blocks still held by requests after the disconnect"
+        assert stats["blocks_used"] == cached, (
+            f"{stats['blocks_used']} blocks used, but only {cached} are the prefix cache's")
+        used.append(stats["blocks_used"])
+    assert len(set(used)) == 1, f"blocks_used grew across disconnects: {used}"
+    # Aborted, not run to max_tokens: well under 10 x 256 tokens in all.
+    generated = client.get("/stats").json()["total_output_tokens"] - before
+    assert generated < 10 * 64, f"{generated} tokens generated across 10 disconnects"
 
 
 def test_root_serves_the_ui(client):
